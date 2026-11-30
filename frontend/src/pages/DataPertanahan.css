@@ -1,0 +1,562 @@
+
+.land-data-page {
+  display: flex;
+  flex-direction: column;
+  gap: 25px;
+  color: #244c3d;
+}
+
+.land-data-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 15px;
+}
+
+.land-data-breadcrumb {
+  color: #87958d;
+  font-size: 11px;
+}
+
+.land-data-header h1 {
+  margin: 8px 0 5px;
+  color: #174f3d;
+  font-size: 27px;
+  font-weight: 750;
+}
+
+.land-data-header p {
+  margin: 0;
+  color: #87958d;
+  font-size: 13px;
+}
+
+.land-data-header-tag {
+  padding: 9px 14px;
+  border-radius: 8px;
+  background: #eaf4ee;
+  color: #247453;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.land-data-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.land-summary-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 21px;
+  border: 1px solid #e8eeea;
+  border-radius: 13px;
+  background: white;
+}
+
+.land-summary-icon {
+  width: 39px;
+  height: 39px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  font-size: 18px;
+}
+
+.land-summary-icon.green {
+  background: #e9f4ed;
+  color: #267653;
+}
+
+.land-summary-icon.blue {
+  background: #eaf1fb;
+  color: #4380c9;
+}
+
+.land-summary-icon.orange {
+  background: #fff2e5;
+  color: #d58a39;
+}
+
+.land-summary-card > span {
+  color: #78877f;
+  font-size: 12px;
+}
+
+.land-summary-card > strong {
+  color: #174f3d;
+  font-size: 25px;
+  font-weight: 750;
+}
+
+.land-summary-card > small {
+  color: #9aa69f;
+  font-size: 11px;
+}
+
+.land-data-panel {
+  padding: 25px;
+  border: 1px solid #e8eeea;
+  border-radius: 14px;
+  background: white;
+  min-width: 0;
+}
+
+.land-data-panel-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 15px;
+  margin-bottom: 22px;
+}
+
+.land-data-panel-heading > div:first-child > span {
+  color: #87958d;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.land-data-panel-heading h2 {
+  margin: 7px 0 5px;
+  color: #174f3d;
+  font-size: 19px;
+}
+
+.land-data-panel-heading p {
+  margin: 0;
+  color: #87958d;
+  font-size: 12px;
+}
+
+.land-data-total {
+  padding: 8px 12px;
+  border-radius: 7px;
+  background: #edf5f0;
+  color: #267653;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.land-data-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 20px;
+}
+
+.land-search-box {
+  flex: 1 1 240px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 180px;
+  padding: 0 13px;
+  border: 1px solid #e2e9e4;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.land-search-box span {
+  color: #729080;
+  font-size: 19px;
+}
+
+.land-search-box input {
+  width: 100%;
+  min-width: 0;
+  height: 40px;
+  border: none;
+  outline: none;
+  color: #315b48;
+  background: transparent;
+  font-size: 12px;
+}
+
+.land-search-box input::placeholder {
+  color: #a0aaa4;
+}
+
+.land-data-filters select {
+  max-width: 190px;
+  height: 42px;
+  padding: 0 12px;
+  border: 1px solid #e2e9e4;
+  border-radius: 8px;
+  outline: none;
+  background: white;
+  color: #60736a;
+  font-size: 11px;
+}
+
+.land-filter-reset {
+  height: 42px;
+  padding: 0 14px;
+  border: 1px solid #e2e9e4;
+  border-radius: 8px;
+  background: white;
+  color: #718078;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.land-filter-reset:hover {
+  background: #f1f6f2;
+  color: #267653;
+}
+
+.land-data-table-wrapper {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid #edf0ed;
+  border-radius: 9px;
+}
+
+.land-data-table {
+  width: 100%;
+  min-width: 1050px;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.land-data-table thead {
+  background: #f3f7f4;
+}
+
+.land-data-table th {
+  padding: 14px 13px;
+  color: #5d7567;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.land-data-table td {
+  padding: 14px 13px;
+  border-top: 1px solid #edf1ed;
+  color: #66766d;
+  font-size: 11px;
+  vertical-align: middle;
+}
+
+.land-data-table tbody tr:hover {
+  background: #f8fbf8;
+}
+
+.land-table-nop {
+  color: #286b49 !important;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.land-table-message {
+  height: 110px;
+  text-align: center;
+  color: #8a9990 !important;
+}
+
+.land-status {
+  display: inline-block;
+  padding: 5px 9px;
+  border-radius: 20px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.land-status.paid {
+  background: #e8f5ec;
+  color: #28784e;
+}
+
+.land-status.unpaid {
+  background: #fff2e8;
+  color: #c17b35;
+}
+
+.land-detail-button {
+  padding: 7px 11px;
+  border: 1px solid #dcebe1;
+  border-radius: 6px;
+  background: white;
+  color: #28734f;
+  font-size: 10px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.land-detail-button:hover {
+  background: #edf6f0;
+}
+
+.land-data-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 19px;
+}
+
+.land-data-pagination > span {
+  color: #89968f;
+  font-size: 11px;
+}
+
+.land-data-pagination > div {
+  display: flex;
+  gap: 8px;
+}
+
+.land-data-pagination button {
+  padding: 9px 12px;
+  border: 1px solid #e1e9e3;
+  border-radius: 7px;
+  background: white;
+  color: #47715b;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.land-data-pagination button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.land-data-error {
+  padding: 12px 15px;
+  border: 1px solid #f0d8d4;
+  border-radius: 8px;
+  background: #fff7f5;
+  color: #a94d42;
+  font-size: 12px;
+}
+
+.land-detail-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 5000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(20, 43, 32, 0.45);
+}
+
+.land-detail-modal {
+  width: 100%;
+  max-width: 600px;
+  max-height: 85vh;
+  overflow-y: auto;
+  padding: 25px;
+  border-radius: 14px;
+  background: white;
+  box-shadow: 0 15px 45px rgba(0, 0, 0, 0.15);
+}
+
+.land-detail-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: 22px;
+}
+
+.land-detail-heading span {
+  color: #829188;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.land-detail-heading h2 {
+  margin: 7px 0 0;
+  color: #174f3d;
+  font-size: 20px;
+}
+
+.land-detail-heading button {
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 7px;
+  background: #f0f5f1;
+  color: #53705f;
+  font-size: 22px;
+  cursor: pointer;
+}
+
+.land-detail-nop {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 15px;
+  border: 1px solid #dcebe1;
+  border-radius: 9px;
+  background: #f0f7f2;
+  overflow-wrap: anywhere;
+}
+
+.land-detail-nop small,
+.land-detail-grid small {
+  color: #829188;
+  font-size: 11px;
+}
+
+.land-detail-nop strong {
+  color: #246b49;
+  font-size: 14px;
+}
+
+.land-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 20px;
+  margin-top: 13px;
+}
+
+.land-detail-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 14px 0;
+  border-bottom: 1px solid #edf1ed;
+  overflow-wrap: anywhere;
+}
+
+.land-detail-grid strong {
+  color: #3e594b;
+  font-size: 12px;
+}
+
+@media (max-width: 900px) {
+  .land-data-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .land-data-summary {
+    grid-template-columns: 1fr;
+  }
+
+  .land-data-panel {
+    padding: 16px;
+  }
+
+  .land-data-panel-heading {
+    align-items: flex-start;
+  }
+
+  .land-data-filters select {
+    flex: 1 1 100%;
+    max-width: none;
+  }
+
+  .land-data-pagination {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .land-detail-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+
+.land-data-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.land-status-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  margin-top: 12px;
+}
+
+.land-status-summary div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.land-status-summary small {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.land-status-summary strong {
+  font-size: 20px;
+  font-weight: 700;
+  color: #174f3d
+}
+
+@media (max-width: 900px) {
+  .land-data-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .land-data-summary {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ---------- 4 KOTAK RINGKASAN: tinggi sama, isi memenuhi kotak ---------- */
+
+.land-data-summary {
+  align-items: stretch;
+}
+
+.land-summary-card {
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+}
+
+.land-summary-head {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+
+.land-summary-head .land-summary-icon {
+  flex-shrink: 0;
+}
+
+.land-summary-head > span {
+  color: #78877f;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.land-summary-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.land-summary-body > strong {
+  color: #174f3d;
+  font-size: 30px;
+  font-weight: 750;
+  line-height: 1.1;
+}
+
+.land-summary-body > small {
+  color: #9aa69f;
+  font-size: 11px;
+}
+
+.land-summary-card .land-status-summary {
+  margin-top: 0;
+  width: 100%;
+}

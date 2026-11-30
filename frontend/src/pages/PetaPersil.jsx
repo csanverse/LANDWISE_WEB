@@ -1,0 +1,3178 @@
+
+import { useState, useEffect, useRef } from 'react'
+import { Link } from 'react-router-dom'
+import { useAuth } from '../context/AuthContext'
+import L from 'leaflet'
+
+import {
+  MapContainer,
+  TileLayer,
+  WMSTileLayer,
+  ZoomControl,
+  Circle,
+  CircleMarker,
+  Popup,
+  GeoJSON,
+  useMap,
+  useMapEvents
+} from 'react-leaflet'
+
+import '@geoman-io/leaflet-geoman-free'
+import '@geoman-io/leaflet-geoman-free/dist/leaflet-geoman.css'
+
+import shp from 'shpjs'
+import { kml as kmlToGeoJSON } from '@tmcw/togeojson'
+import JSZip from 'jszip'
+import { jsPDF } from 'jspdf'
+import * as turf from '@turf/turf'
+
+import 'leaflet/dist/leaflet.css'
+import './PetaPersil.css'
+
+
+/* =================================
+   KONFIGURASI GEOSERVER
+================================= */
+
+const GEOSERVER_URL = '/geoserver/wms'
+const PERSIL_LAYER = 'landwise:v_persil_publik'
+
+/*
+  Atribut persil yang boleh dilihat Guest.
+  Data lain (NOP, nilai pajak, status hak, kode zona, dsb.)
+  hanya tampil untuk akun yang sudah login.
+  Nama field tidak membedakan huruf besar/kecil.
+*/
+const GUEST_PARCEL_FIELDS = [
+  'letak_objek',
+  'letak_obje',
+  'luas_tanah',
+  'penggunaan_tanah',
+  'peng_tanah',
+  'penggunaan_bangunan',
+  'peng_bangu'
+]
+
+const isGuestVisibleField = key =>
+  GUEST_PARCEL_FIELDS.includes(String(key).toLowerCase())
+
+const INITIAL_CENTER = [-7.618974, 110.189347]
+const INITIAL_ZOOM = 15
+const MIN_ZOOM = 4
+const MAX_ZOOM = 18
+
+
+/* =================================
+   DATA LAYER LANDWISE
+================================= */
+
+const initialLayers = [
+  {
+    id: 'persil',
+    name: 'Persil Tanah',
+    group: 'Pertanahan',
+    type: 'Polygon',
+    color: '#4c956c',
+    source: 'GeoServer / PostGIS',
+    year: 'Belum ditentukan',
+    crs: 'EPSG:32749',
+    wmsLayerName: 'landwise:v_persil_publik',
+    available: true,
+    visible: true,
+    opacity: 100
+  },
+  {
+    id: 'penggunaan',
+    name: 'Penggunaan Lahan',
+    group: 'Penggunaan Tanah',
+    type: 'Polygon',
+    color: '#e2a84b',
+    source: 'GeoServer / PostGIS',
+    year: 'Belum ditentukan',
+    crs: 'EPSG:32749',
+    wmsLayerName: 'landwise:penggunaan_lahan',
+    available: true,
+    visible: false,
+    opacity: 100
+  },
+  {
+    id: 'jalan',
+    name: 'Jaringan Jalan',
+    group: 'Aksesibilitas',
+    type: 'MultiLineString',
+    color: '#d65b4a',
+    source: 'SHP / PostGIS / GeoServer',
+    year: 'Belum ditentukan',
+    crs: 'EPSG:32749',
+    wmsLayerName: 'landwise:jaringan_jalan',
+    available: true,
+    visible: false,
+    opacity: 100
+  },
+  {
+    id: 'toponim',
+    name: 'Toponim',
+    group: 'Toponimi',
+    type: 'Point',
+    color: '#3e91b5',
+    source: 'GeoServer / PostGIS',
+    year: 'Belum ditentukan',
+    crs: 'EPSG:32749',
+    wmsLayerName: 'landwise:toponimi',
+    available: true,
+    visible: false,
+    opacity: 100
+  }
+]
+
+const getLayerGroups = layers => [
+  ...new Set(layers.map(layer => layer.group))
+]
+
+
+/* =================================
+   UTILITAS
+================================= */
+
+function getLegendUrl(layerName) {
+  const params = new URLSearchParams({
+    SERVICE: 'WMS',
+    VERSION: '1.1.1',
+    REQUEST: 'GetLegendGraphic',
+    FORMAT: 'image/png',
+    LAYER: layerName,
+    LEGEND_OPTIONS: 'fontName:Arial;fontSize:10'
+  })
+
+  return `${GEOSERVER_URL}?${params.toString()}`
+}
+
+function formatArea(area) {
+  return area >= 10000
+    ? `${(area / 10000).toFixed(3)} ha`
+    : `${area.toFixed(2)} m²`
+}
+
+function getFeatureCollection(data) {
+  if (data?.type === 'FeatureCollection') return data
+
+  if (data?.type === 'Feature') {
+    return {
+      type: 'FeatureCollection',
+      features: [data]
+    }
+  }
+
+  throw new Error('Data tidak memiliki struktur GeoJSON yang valid.')
+}
+
+function analyzeParcelGeometry(feature) {
+  if (!feature?.geometry) return null
+
+  try {
+    const area = turf.area(feature)
+
+    const boundary = turf.polygonToLine(feature)
+    const perimeter = turf.length(boundary, {
+      units: 'kilometers'
+    })
+
+    const center = turf.centroid(feature)
+
+    return {
+      area,
+      perimeter,
+      geometry: feature.geometry,
+      centroid: {
+        longitude: center.geometry.coordinates[0],
+        latitude: center.geometry.coordinates[1]
+      }
+    }
+  } catch (error) {
+    console.error('Analisis geometri persil:', error)
+    return null
+  }
+}
+
+/* =================================
+   COORDINATE TRACKER
+================================= */
+
+function CoordinateTracker({ setCoordinates }) {
+  const lastUpdate = useRef(0)
+
+  useMapEvents({
+    mousemove(e) {
+      const now = Date.now()
+
+      if (now - lastUpdate.current < 100) return
+
+      lastUpdate.current = now
+
+      setCoordinates({
+        lat: e.latlng.lat,
+        lng: e.latlng.lng
+      })
+    },
+
+    mouseout() {
+      setCoordinates(null)
+    }
+  })
+
+  return null
+}
+
+
+/* =================================
+   MAP MEASUREMENT
+================================= */
+
+function MapMeasurement() {
+  const map = useMap()
+
+  const [isOpen, setIsOpen] = useState(false)
+  const [measurement, setMeasurement] = useState(null)
+  const [activeTool, setActiveTool] = useState('')
+
+  const drawnLayers = useRef([])
+
+  // Bersihkan hasil gambar & mode gambar saat komponen di-reset/unmount
+  useEffect(() => {
+    return () => {
+      map.pm?.disableDraw()
+
+      drawnLayers.current.forEach(layer => {
+        if (map.hasLayer(layer)) {
+          map.removeLayer(layer)
+        }
+      })
+
+      drawnLayers.current = []
+    }
+  }, [map])
+
+  useEffect(() => {
+    if (!map.pm) return
+
+    const handleCreate = event => {
+      const layer = event.layer
+      drawnLayers.current.push(layer)
+
+      const feature = layer.toGeoJSON()
+
+      try {
+        if (feature.geometry.type === 'LineString') {
+          const distance = turf.length(feature, {
+            units: 'kilometers'
+          })
+
+          setMeasurement({
+            type: 'Hasil Pengukuran Jarak',
+            value: distance >= 1
+              ? `${distance.toFixed(3)} km`
+              : `${(distance * 1000).toFixed(2)} meter`
+          })
+        } else if (
+          feature.geometry.type === 'Polygon' ||
+          feature.geometry.type === 'MultiPolygon'
+        ) {
+          const area = turf.area(feature)
+
+          const perimeter = turf.length(
+            turf.polygonToLine(feature),
+            { units: 'kilometers' }
+          )
+
+          setMeasurement({
+            type: activeTool === 'polygon'
+              ? 'Hasil Gambar Polygon'
+              : 'Hasil Pengukuran Luas',
+            value: formatArea(area),
+            perimeter: `${(perimeter * 1000).toFixed(2)} meter`
+          })
+        }
+      } catch (error) {
+        console.error('Pengukuran:', error)
+
+        setMeasurement({
+          type: 'Hasil Pengukuran',
+          value: 'Geometri tidak dapat dihitung.'
+        })
+      }
+
+      map.pm.disableDraw()
+      setActiveTool('')
+    }
+
+    map.on('pm:create', handleCreate)
+
+    return () => {
+      map.off('pm:create', handleCreate)
+    }
+  }, [map, activeTool])
+
+  const startMeasure = type => {
+    if (!map.pm) {
+      alert('Fitur pengukuran belum berhasil dimuat.')
+      return
+    }
+
+    map.pm.disableDraw()
+    setMeasurement(null)
+    setActiveTool(type)
+    setIsOpen(false)
+
+    if (type === 'line') {
+      map.pm.enableDraw('Line', {
+        snappable: true,
+        templineStyle: {
+          color: '#2878c8',
+          weight: 3
+        },
+        hintlineStyle: {
+          color: '#2878c8',
+          dashArray: [5, 5]
+        },
+        pathOptions: {
+          color: '#2878c8',
+          weight: 3
+        }
+      })
+
+      return
+    }
+
+    const isPolygon = type === 'polygon'
+    const color = isPolygon ? '#d18a35' : '#268653'
+
+    map.pm.enableDraw('Polygon', {
+      snappable: true,
+      templineStyle: { color, weight: 2 },
+      hintlineStyle: {
+        color,
+        dashArray: [5, 5]
+      },
+      pathOptions: {
+        color,
+        fillColor: isPolygon ? '#edbd75' : '#65b985',
+        fillOpacity: 0.25,
+        weight: 2
+      }
+    })
+  }
+
+  const clearMeasurements = () => {
+    map.pm?.disableDraw()
+
+    drawnLayers.current.forEach(layer => {
+      if (map.hasLayer(layer)) {
+        map.removeLayer(layer)
+      }
+    })
+
+    drawnLayers.current = []
+    setMeasurement(null)
+    setActiveTool('')
+    setIsOpen(false)
+  }
+
+  return (
+    <div
+      className="parcel-measure-dropdown"
+      onPointerDown={e => e.stopPropagation()}
+      onMouseDown={e => e.stopPropagation()}
+      onTouchStart={e => e.stopPropagation()}
+      onClick={e => e.stopPropagation()}
+      onDoubleClick={e => e.stopPropagation()}
+      onWheel={e => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        className={`parcel-measure-trigger ${activeTool ? 'active' : ''}`}
+        onClick={() => setIsOpen(prev => !prev)}
+      >
+        <span>⌖</span>
+        <span>Alat Ukur</span>
+        <span className="measure-chevron">
+          {isOpen ? '⌃' : '⌄'}
+        </span>
+      </button>
+
+      {isOpen && (
+        <div className="parcel-measure-menu">
+          <button
+            type="button"
+            onClick={() => startMeasure('line')}
+          >
+            ↔ Ukur Jarak
+          </button>
+
+          <button
+            type="button"
+            onClick={() => startMeasure('polygon')}
+          >
+            ⬡ Ukur Luas / Gambar Polygon
+          </button>
+
+          <div className="measure-menu-divider" />
+
+          <button
+            type="button"
+            className="measure-reset-option"
+            onClick={clearMeasurements}
+          >
+            ↻ Reset Pengukuran
+          </button>
+        </div>
+      )}
+
+      {activeTool && (
+        <div className="parcel-measure-hint">
+          {activeTool === 'line'
+            ? 'Klik titik awal dan titik berikutnya. Klik dua kali untuk menyelesaikan garis.'
+            : 'Klik beberapa titik untuk membentuk polygon. Klik dua kali pada titik terakhir untuk menyelesaikan. Luas dan keliling akan dihitung otomatis.'}
+        </div>
+      )}
+
+      {measurement && (
+        <div className="parcel-measure-result">
+          <strong>{measurement.type}</strong>
+          <span>{measurement.value}</span>
+
+          {measurement.perimeter && (
+            <small>Keliling: {measurement.perimeter}</small>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+
+/* =================================
+   UPLOAD & RESET DATA SPASIAL
+================================= */
+
+function UploadSpatialData({
+  onUpload,
+  onReset,
+  uploadCount = 0
+}) {
+  const fileInput = useRef(null)
+
+  const [uploading, setUploading] = useState(false)
+  const [showMenu, setShowMenu] = useState(false)
+
+  const parseKml = text => {
+    const xml = new DOMParser().parseFromString(text, 'text/xml')
+
+    if (xml.querySelector('parsererror')) {
+      throw new Error('Dokumen KML tidak valid.')
+    }
+
+    return getFeatureCollection(kmlToGeoJSON(xml))
+  }
+
+  const handleFile = async event => {
+    const file = event.target.files?.[0]
+    if (!file) return
+
+    setUploading(true)
+    setShowMenu(false)
+
+    try {
+      const extension = file.name.split('.').pop().toLowerCase()
+      let parsed
+      let missingPrj = false
+
+      if (['shp', 'dbf', 'shx', 'prj', 'cpg'].includes(extension)) {
+        throw new Error(
+          'File SHP harus dikemas dalam satu file ZIP (.shp, .dbf, .shx, dan .prj).'
+        )
+      }
+
+      if (extension === 'zip') {
+        const arrayBuffer = await file.arrayBuffer()
+        const zip = await JSZip.loadAsync(arrayBuffer)
+
+        const names = Object.values(zip.files)
+          .filter(item => !item.dir)
+          .map(item => item.name.toLowerCase())
+
+        if (!names.some(name => name.endsWith('.shp'))) {
+          throw new Error(
+            'ZIP tidak berisi file .shp. Pastikan shapefile berada di dalam ZIP.'
+          )
+        }
+
+        if (!names.some(name => name.endsWith('.dbf'))) {
+          throw new Error(
+            'ZIP tidak berisi file .dbf. Sertakan seluruh komponen shapefile.'
+          )
+        }
+
+        if (!names.some(name => name.endsWith('.prj'))) {
+          missingPrj = true
+        }
+
+        parsed = await shp(arrayBuffer)
+      } else if (extension === 'kml') {
+        parsed = parseKml(await file.text())
+      } else if (extension === 'kmz') {
+        const zip = await JSZip.loadAsync(file)
+
+        const kmlFile = Object.values(zip.files).find(
+          item =>
+            !item.dir &&
+            item.name.toLowerCase().endsWith('.kml')
+        )
+
+        if (!kmlFile) {
+          throw new Error('File KMZ tidak memiliki dokumen KML.')
+        }
+
+        parsed = parseKml(await kmlFile.async('text'))
+      } else {
+        throw new Error(
+          'Format tidak didukung. Gunakan SHP dalam ZIP, KML, atau KMZ.'
+        )
+      }
+
+      let datasets = []
+
+      if (Array.isArray(parsed)) {
+        datasets = parsed.map((data, index) => ({
+          name: `Layer ${index + 1}`,
+          data: getFeatureCollection(data)
+        }))
+      } else if (
+        parsed?.type === 'FeatureCollection' ||
+        parsed?.type === 'Feature'
+      ) {
+        datasets = [{
+          name: file.name,
+          data: getFeatureCollection(parsed)
+        }]
+      } else if (parsed && typeof parsed === 'object') {
+        datasets = Object.entries(parsed)
+          .filter(([, data]) =>
+            data && (
+              data.type === 'FeatureCollection' ||
+              data.type === 'Feature'
+            )
+          )
+          .map(([name, data]) => ({
+            name,
+            data: getFeatureCollection(data)
+          }))
+      }
+
+      if (!datasets.length) {
+        throw new Error(
+          'Tidak ditemukan layer spasial yang dapat dibaca.'
+        )
+      }
+
+      datasets.forEach((dataset, index) => {
+        onUpload({
+          id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 7)}`,
+          name: datasets.length > 1
+            ? `${file.name} - ${dataset.name}`
+            : file.name,
+          data: dataset.data
+        })
+      })
+
+      alert(
+        missingPrj
+          ? `${file.name} berhasil ditambahkan ke peta.\n\nCatatan: ZIP tidak berisi file .prj, sehingga koordinat dianggap WGS 84. Jika posisi data tidak sesuai, sertakan file .prj.`
+          : `${file.name} berhasil ditambahkan ke peta.`
+      )
+    } catch (error) {
+      console.error('Upload spasial:', error)
+      alert(`Gagal membaca file: ${error.message}`)
+    } finally {
+      setUploading(false)
+      event.target.value = ''
+    }
+  }
+
+  const handleReset = () => {
+    if (uploadCount === 0) {
+      alert('Belum ada data spasial yang diunggah.')
+      setShowMenu(false)
+      return
+    }
+
+    const confirmed = window.confirm(
+      `Hapus seluruh ${uploadCount} layer data yang sudah diunggah dari peta?`
+    )
+
+    if (!confirmed) return
+
+    onReset()
+    setShowMenu(false)
+
+    alert('Seluruh data upload berhasil dihapus dari peta.')
+  }
+
+  return (
+    <div className="parcel-upload-control">
+      <input
+        ref={fileInput}
+        type="file"
+        accept=".zip,.kml,.kmz"
+        onChange={handleFile}
+        hidden
+      />
+
+      <button
+        type="button"
+        className={`parcel-upload-button ${showMenu ? 'active' : ''}`}
+        onClick={() => setShowMenu(prev => !prev)}
+        disabled={uploading}
+      >
+        <span className="upload-icon">
+          {uploading ? (
+            <span className="upload-spinner"></span>
+          ) : (
+            <svg
+              viewBox="0 0 24 24"
+              width="17"
+              height="17"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M12 16V4" />
+              <path d="m7 9 5-5 5 5" />
+              <path d="M5 15v4a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-4" />
+            </svg>
+          )}
+        </span>
+
+        <span className="upload-text">
+          <strong>
+            {uploading ? 'Memproses...' : 'Data Spasial'}
+          </strong>
+          <small>SHP dalam ZIP · KML · KMZ</small>
+        </span>
+
+        <span className="upload-dropdown-arrow">
+          {showMenu ? '⌃' : '⌄'}
+        </span>
+      </button>
+
+      {showMenu && (
+        <div className="parcel-upload-menu">
+          <button
+            type="button"
+            onClick={() => {
+              setShowMenu(false)
+              fileInput.current?.click()
+            }}
+          >
+            <span>↑</span>
+            <span>
+              <strong>Upload SHP dalam ZIP / KML / KMZ</strong>
+              <small>SHP wajib berupa ZIP (.shp, .dbf, .shx, .prj)</small>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="upload-reset-option"
+            onClick={handleReset}
+          >
+            <span>↻</span>
+            <span>
+              <strong>Reset Data Upload</strong>
+              <small>Hapus seluruh data yang diunggah</small>
+            </span>
+          </button>
+
+          <div className="upload-menu-footer">
+            {uploadCount} layer sedang ditampilkan
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+
+/* =================================
+   PETA PERSIL UNTUK PDF
+================================= */
+
+const PDF_BASEMAP_TILES = {
+  osm: {
+    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    attribution: '© OpenStreetMap contributors'
+  },
+  satellite: {
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    attribution: 'Tiles © Esri'
+  }
+}
+
+function lngLatToWorldPixel(lng, lat, zoom) {
+  const scale = 256 * 2 ** zoom
+  const sin = Math.sin((lat * Math.PI) / 180)
+
+  return {
+    x: ((lng + 180) / 360) * scale,
+    y: (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * scale
+  }
+}
+
+function worldPixelToLngLat(x, y, zoom) {
+  const scale = 256 * 2 ** zoom
+  const lng = (x / scale) * 360 - 180
+  const n = Math.PI - (2 * Math.PI * y) / scale
+  const lat = (180 / Math.PI) * Math.atan(Math.sinh(n))
+
+  return { lng, lat }
+}
+
+function loadImage(src, { cors = false, timeout = 7000 } = {}) {
+  return new Promise(resolve => {
+    const image = new Image()
+    let finished = false
+
+    const done = result => {
+      if (finished) return
+      finished = true
+      resolve(result)
+    }
+
+    if (cors) image.crossOrigin = 'anonymous'
+
+    image.onload = () => done(image)
+    image.onerror = () => done(null)
+    setTimeout(() => done(null), timeout)
+
+    image.src = src
+  })
+}
+
+function getPolygonRings(geometry) {
+  if (!geometry) return []
+
+  if (geometry.type === 'Polygon') return geometry.coordinates
+  if (geometry.type === 'MultiPolygon') return geometry.coordinates.flat()
+
+  return []
+}
+
+function isLngLat(coordinate) {
+  return (
+    Array.isArray(coordinate) &&
+    Math.abs(coordinate[0]) <= 180 &&
+    Math.abs(coordinate[1]) <= 90
+  )
+}
+
+// Membuat gambar peta (basemap + persil sekitar + bidang terpilih)
+// Mengembalikan data URL JPEG atau null jika geometri tidak valid.
+async function renderParcelMapImage(geometry, basemap = 'osm') {
+  const rings = getPolygonRings(geometry)
+
+  if (!rings.length || !isLngLat(rings[0][0])) return null
+
+  const WIDTH = 1100
+  const HEIGHT = 700
+
+  const [minLng, minLat, maxLng, maxLat] = turf.bbox({
+    type: 'Feature',
+    properties: {},
+    geometry
+  })
+
+  // Pilih zoom terbesar agar bidang masih muat dengan ruang di sekelilingnya
+  let zoom = 18
+
+  for (; zoom > 10; zoom -= 1) {
+    const sw = lngLatToWorldPixel(minLng, minLat, zoom)
+    const ne = lngLatToWorldPixel(maxLng, maxLat, zoom)
+
+    if (
+      Math.abs(ne.x - sw.x) * 1.9 <= WIDTH &&
+      Math.abs(sw.y - ne.y) * 1.9 <= HEIGHT
+    ) {
+      break
+    }
+  }
+
+  const center = lngLatToWorldPixel(
+    (minLng + maxLng) / 2,
+    (minLat + maxLat) / 2,
+    zoom
+  )
+
+  const left = center.x - WIDTH / 2
+  const top = center.y - HEIGHT / 2
+
+  const canvas = document.createElement('canvas')
+  canvas.width = WIDTH
+  canvas.height = HEIGHT
+
+  const ctx = canvas.getContext('2d')
+
+  // Latar cadangan jika tile gagal dimuat
+  ctx.fillStyle = '#eaf1e9'
+  ctx.fillRect(0, 0, WIDTH, HEIGHT)
+
+  ctx.strokeStyle = 'rgba(93, 133, 99, 0.12)'
+  ctx.lineWidth = 1
+
+  for (let gx = 0; gx < WIDTH; gx += 50) {
+    ctx.beginPath()
+    ctx.moveTo(gx, 0)
+    ctx.lineTo(gx, HEIGHT)
+    ctx.stroke()
+  }
+
+  for (let gy = 0; gy < HEIGHT; gy += 50) {
+    ctx.beginPath()
+    ctx.moveTo(0, gy)
+    ctx.lineTo(WIDTH, gy)
+    ctx.stroke()
+  }
+
+  const tileSource = PDF_BASEMAP_TILES[basemap] || PDF_BASEMAP_TILES.osm
+  const tileCount = 2 ** zoom
+
+  const tileJobs = []
+
+  for (
+    let tx = Math.floor(left / 256);
+    tx <= Math.floor((left + WIDTH) / 256);
+    tx += 1
+  ) {
+    for (
+      let ty = Math.floor(top / 256);
+      ty <= Math.floor((top + HEIGHT) / 256);
+      ty += 1
+    ) {
+      if (ty < 0 || ty >= tileCount) continue
+
+      const wrappedX = ((tx % tileCount) + tileCount) % tileCount
+
+      const url = tileSource.url
+        .replace('{z}', zoom)
+        .replace('{x}', wrappedX)
+        .replace('{y}', ty)
+
+      tileJobs.push(
+        loadImage(url, { cors: true }).then(image => ({
+          image,
+          x: tx * 256 - left,
+          y: ty * 256 - top
+        }))
+      )
+    }
+  }
+
+  const tiles = await Promise.all(tileJobs)
+
+  tiles.forEach(tile => {
+    if (tile.image) ctx.drawImage(tile.image, tile.x, tile.y, 256, 256)
+  })
+
+  // Persil di sekitar bidang (layer WMS GeoServer)
+  try {
+    const topLeft = worldPixelToLngLat(left, top, zoom)
+    const bottomRight = worldPixelToLngLat(
+      left + WIDTH,
+      top + HEIGHT,
+      zoom
+    )
+
+    const p1 = L.CRS.EPSG3857.project(
+      L.latLng(bottomRight.lat, topLeft.lng)
+    )
+    const p2 = L.CRS.EPSG3857.project(
+      L.latLng(topLeft.lat, bottomRight.lng)
+    )
+
+    const params = new URLSearchParams({
+      SERVICE: 'WMS',
+      VERSION: '1.1.1',
+      REQUEST: 'GetMap',
+      LAYERS: PERSIL_LAYER,
+      STYLES: '',
+      FORMAT: 'image/png',
+      TRANSPARENT: 'true',
+      SRS: 'EPSG:3857',
+      BBOX: [p1.x, p1.y, p2.x, p2.y].join(','),
+      WIDTH: String(WIDTH),
+      HEIGHT: String(HEIGHT)
+    })
+
+    const overlay = await loadImage(
+      `${GEOSERVER_URL}?${params.toString()}`,
+      { timeout: 9000 }
+    )
+
+    if (overlay) {
+      ctx.globalAlpha = 0.85
+      ctx.drawImage(overlay, 0, 0, WIDTH, HEIGHT)
+      ctx.globalAlpha = 1
+    }
+  } catch (error) {
+    console.error('Overlay persil PDF:', error)
+  }
+
+  // Bidang terpilih
+  const toCanvas = ([lng, lat]) => {
+    const point = lngLatToWorldPixel(lng, lat, zoom)
+    return [point.x - left, point.y - top]
+  }
+
+  ctx.beginPath()
+
+  rings.forEach(ring => {
+    ring.forEach((coordinate, index) => {
+      const [px, py] = toCanvas(coordinate)
+      if (index === 0) ctx.moveTo(px, py)
+      else ctx.lineTo(px, py)
+    })
+    ctx.closePath()
+  })
+
+  ctx.fillStyle = 'rgba(201, 135, 62, 0.30)'
+  ctx.fill('evenodd')
+
+  ctx.lineJoin = 'round'
+  ctx.strokeStyle = '#ffffff'
+  ctx.lineWidth = 8
+  ctx.stroke()
+
+  ctx.strokeStyle = '#c9873e'
+  ctx.lineWidth = 4
+  ctx.stroke()
+
+  // Titik batas (sudut bidang)
+  const outerRing = rings[0]
+
+  if (outerRing.length <= 40) {
+    outerRing.slice(0, -1).forEach(coordinate => {
+      const [px, py] = toCanvas(coordinate)
+
+      ctx.fillStyle = '#ffffff'
+      ctx.strokeStyle = '#c9873e'
+      ctx.lineWidth = 3
+      ctx.fillRect(px - 6, py - 6, 12, 12)
+      ctx.strokeRect(px - 6, py - 6, 12, 12)
+    })
+  }
+
+  // Skala
+  const centerLat = (minLat + maxLat) / 2
+  const metersPerPixel =
+    (156543.03392 * Math.cos((centerLat * Math.PI) / 180)) / 2 ** zoom
+
+  const niceLengths = [5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000]
+  const targetMeters = metersPerPixel * 220
+
+  const scaleMeters =
+    [...niceLengths].reverse().find(value => value <= targetMeters) ||
+    niceLengths[0]
+
+  const scalePixels = scaleMeters / metersPerPixel
+
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.88)'
+  ctx.fillRect(18, HEIGHT - 62, scalePixels + 36, 44)
+
+  ctx.strokeStyle = '#243b2f'
+  ctx.lineWidth = 3
+  ctx.beginPath()
+  ctx.moveTo(36, HEIGHT - 32)
+  ctx.lineTo(36 + scalePixels, HEIGHT - 32)
+  ctx.moveTo(36, HEIGHT - 40)
+  ctx.lineTo(36, HEIGHT - 28)
+  ctx.moveTo(36 + scalePixels, HEIGHT - 40)
+  ctx.lineTo(36 + scalePixels, HEIGHT - 28)
+  ctx.stroke()
+
+  ctx.fillStyle = '#243b2f'
+  ctx.font = 'bold 20px sans-serif'
+  ctx.fillText(
+    scaleMeters >= 1000
+      ? `${scaleMeters / 1000} km`
+      : `${scaleMeters} m`,
+    36,
+    HEIGHT - 44
+  )
+
+  // Arah utara
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.88)'
+  ctx.fillRect(WIDTH - 74, 18, 56, 82)
+
+  ctx.fillStyle = '#315e46'
+  ctx.beginPath()
+  ctx.moveTo(WIDTH - 46, 52)
+  ctx.lineTo(WIDTH - 32, 90)
+  ctx.lineTo(WIDTH - 46, 82)
+  ctx.lineTo(WIDTH - 60, 90)
+  ctx.closePath()
+  ctx.fill()
+
+  ctx.fillStyle = '#243b2f'
+  ctx.font = 'bold 22px sans-serif'
+  ctx.textAlign = 'center'
+  ctx.fillText('N', WIDTH - 46, 42)
+  ctx.textAlign = 'left'
+
+  // Atribusi basemap
+  ctx.font = '16px sans-serif'
+
+  const attributionWidth = ctx.measureText(tileSource.attribution).width
+
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.85)'
+  ctx.fillRect(WIDTH - attributionWidth - 24, HEIGHT - 28, attributionWidth + 24, 28)
+
+  ctx.fillStyle = '#4b5563'
+  ctx.fillText(tileSource.attribution, WIDTH - attributionWidth - 12, HEIGHT - 9)
+
+  try {
+    return {
+      dataUrl: canvas.toDataURL('image/jpeg', 0.9),
+      ratio: HEIGHT / WIDTH,
+      hasBasemap: tiles.some(tile => tile.image)
+    }
+  } catch (error) {
+    console.error('Ekspor peta PDF:', error)
+    return null
+  }
+}
+
+// Mengambil geometri persil (EPSG:4326) dari GeoServer berdasarkan NOP
+async function fetchParcelGeometry(properties) {
+  const nopKey = Object.keys(properties || {}).find(
+    key => key.toLowerCase() === 'nop'
+  )
+
+  if (!nopKey) return null
+
+  const nop = String(properties[nopKey]).replace(/'/g, "''")
+
+  const params = new URLSearchParams({
+    service: 'WFS',
+    version: '1.1.0',
+    request: 'GetFeature',
+    typeName: PERSIL_LAYER,
+    outputFormat: 'application/json',
+    srsName: 'EPSG:4326',
+    maxFeatures: '1',
+    CQL_FILTER: `nop='${nop}'`
+  })
+
+  const response = await fetch(
+    `/geoserver/wfs?${params.toString()}`
+  )
+
+  if (!response.ok) return null
+
+  const result = await response.json()
+
+  return result.features?.[0]?.geometry || null
+}
+
+function toDMS(value, positive, negative) {
+  const direction = value >= 0 ? positive : negative
+  const absolute = Math.abs(value)
+
+  const degrees = Math.floor(absolute)
+  const minutesFloat = (absolute - degrees) * 60
+  const minutes = Math.floor(minutesFloat)
+  const seconds = ((minutesFloat - minutes) * 60).toFixed(2)
+
+  return `${degrees}° ${minutes}' ${seconds}" ${direction}`
+}
+
+
+/* =================================
+   DOWNLOAD INFORMASI PERSIL PDF
+================================= */
+
+async function downloadParcelPDF(
+  properties,
+  analysis = null,
+  basemap = 'osm',
+  restricted = false
+) {
+  if (!properties) return
+
+  const excludedFields = [
+    'geom',
+    'geometry',
+    'the_geom',
+    'shape'
+  ]
+
+  const rows = Object.entries(properties).filter(([key, value]) =>
+    value !== null &&
+    value !== undefined &&
+    value !== '' &&
+    !excludedFields.includes(key.toLowerCase()) &&
+    (!restricted || isGuestVisibleField(key))
+  )
+
+  const pdf = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'a4'
+  })
+
+  const pageWidth = pdf.internal.pageSize.getWidth()
+  const pageHeight = pdf.internal.pageSize.getHeight()
+  const margin = 18
+  const contentWidth = pageWidth - margin * 2
+
+  let y = 22
+
+  const ensureSpace = needed => {
+    if (y + needed > pageHeight - margin) {
+      pdf.addPage()
+      y = 20
+    }
+  }
+
+  const sectionTitle = title => {
+    ensureSpace(14)
+
+    pdf.setFont('helvetica', 'bold')
+    pdf.setFontSize(11)
+    pdf.setTextColor(23, 79, 61)
+    pdf.text(title, margin, y)
+    pdf.setTextColor(0, 0, 0)
+
+    y += 6
+  }
+
+  const infoRow = (label, value) => {
+    const valueLines = pdf.splitTextToSize(
+      String(value),
+      contentWidth * 0.62
+    )
+
+    const rowHeight = valueLines.length * 5 + 4
+
+    ensureSpace(rowHeight)
+
+    pdf.setFont('helvetica', 'bold')
+    pdf.setFontSize(9)
+    pdf.text(label, margin, y)
+
+    pdf.setFont('helvetica', 'normal')
+    pdf.text(valueLines, margin + contentWidth * 0.36, y)
+
+    y += rowHeight
+
+    pdf.setDrawColor(225, 225, 225)
+    pdf.line(margin, y - 2, pageWidth - margin, y - 2)
+  }
+
+  /* ---------- JUDUL ---------- */
+
+  pdf.setFont('helvetica', 'bold')
+  pdf.setFontSize(15)
+  pdf.text('INFORMASI BIDANG TANAH', margin, y)
+
+  y += 8
+
+  pdf.setFont('helvetica', 'normal')
+  pdf.setFontSize(9)
+  pdf.text(
+    `Tanggal unduh: ${new Date().toLocaleString('id-ID')}`,
+    margin,
+    y
+  )
+
+  y += 8
+
+  pdf.setDrawColor(190, 190, 190)
+  pdf.line(margin, y, pageWidth - margin, y)
+
+  y += 8
+
+  /* ---------- PETA LOKASI ---------- */
+
+  let parcelAnalysis = analysis
+  let geometry = analysis?.geometry
+
+  const geometryRings = getPolygonRings(geometry)
+  const geometryValid =
+    geometryRings.length > 0 && isLngLat(geometryRings[0][0])
+
+  // Geometri belum ada / bukan lat-lon: ambil ulang dari GeoServer
+  if (!geometryValid) {
+    try {
+      geometry = await fetchParcelGeometry(properties)
+
+      if (geometry) {
+        parcelAnalysis = analyzeParcelGeometry({
+          type: 'Feature',
+          properties: {},
+          geometry
+        })
+      }
+    } catch (error) {
+      console.error('Ambil geometri persil untuk PDF:', error)
+      geometry = null
+    }
+  }
+
+  let map = null
+  let mapError = ''
+
+  if (geometry) {
+    try {
+      map = await renderParcelMapImage(geometry, basemap)
+
+      if (!map) mapError = 'Peta tidak dapat dibuat dari geometri bidang.'
+    } catch (error) {
+      console.error('Render peta PDF:', error)
+      mapError = 'Peta tidak dapat dibuat.'
+    }
+  } else {
+    mapError = 'Geometri bidang tidak ditemukan sehingga peta tidak disertakan.'
+  }
+
+  if (map) {
+    sectionTitle('Peta Lokasi Bidang')
+
+    const imageHeight = contentWidth * map.ratio
+
+    ensureSpace(imageHeight + 10)
+
+    pdf.addImage(
+      map.dataUrl,
+      'JPEG',
+      margin,
+      y,
+      contentWidth,
+      imageHeight
+    )
+
+    pdf.setDrawColor(200, 200, 200)
+    pdf.rect(margin, y, contentWidth, imageHeight)
+
+    y += imageHeight + 5
+
+    pdf.setFont('helvetica', 'italic')
+    pdf.setFontSize(8)
+    pdf.setTextColor(110, 110, 110)
+    pdf.text(
+      map.hasBasemap
+        ? 'Garis oranye menandai bidang tanah terpilih.'
+        : 'Peta dasar tidak dapat dimuat. Garis oranye menandai bidang tanah terpilih.',
+      margin,
+      y
+    )
+    pdf.setTextColor(0, 0, 0)
+
+    y += 8
+  } else {
+    pdf.setFont('helvetica', 'italic')
+    pdf.setFontSize(8)
+    pdf.setTextColor(150, 90, 40)
+    pdf.text(mapError, margin, y)
+    pdf.setTextColor(0, 0, 0)
+
+    y += 8
+  }
+
+  /* ---------- KOORDINAT & LOKASI ---------- */
+
+  if (parcelAnalysis?.centroid) {
+    const { latitude, longitude } = parcelAnalysis.centroid
+
+    sectionTitle('Koordinat dan Lokasi')
+
+    infoRow(
+      'Titik pusat bidang',
+      `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`
+    )
+
+    infoRow(
+      'Format DMS',
+      `${toDMS(latitude, 'LU', 'LS')}  ${toDMS(longitude, 'BT', 'BB')}`
+    )
+
+    infoRow('Lintang (Latitude)', latitude.toFixed(6))
+    infoRow('Bujur (Longitude)', longitude.toFixed(6))
+    infoRow('Sistem koordinat', 'WGS 84 (EPSG:4326)')
+
+    if (Number.isFinite(parcelAnalysis.area)) {
+      infoRow('Luas hasil geometri', formatArea(parcelAnalysis.area))
+    }
+
+    if (Number.isFinite(parcelAnalysis.perimeter)) {
+      infoRow(
+        'Keliling bidang',
+        `${(parcelAnalysis.perimeter * 1000).toFixed(2)} m`
+      )
+    }
+
+    // Atribut lokasi administratif jika tersedia pada data persil
+    const locationPattern =
+      /(alamat|letak|lokasi|desa|kelurahan|kecamatan|kabupaten|kota|provinsi|dusun|rt|rw)/i
+
+    rows
+      .filter(([key]) => locationPattern.test(key))
+      .forEach(([key, value]) => {
+        infoRow(key.replaceAll('_', ' '), value)
+      })
+
+    ensureSpace(8)
+
+    pdf.setFont('helvetica', 'normal')
+    pdf.setFontSize(9)
+    pdf.setTextColor(23, 107, 80)
+    pdf.textWithLink('Buka lokasi di Google Maps', margin, y, {
+      url: `https://www.google.com/maps?q=${latitude},${longitude}`
+    })
+    pdf.setTextColor(0, 0, 0)
+
+    y += 10
+  }
+
+  /* ---------- ATRIBUT PERSIL ---------- */
+
+  sectionTitle('Atribut Bidang Tanah')
+
+  if (restricted) {
+    pdf.setFont('helvetica', 'italic')
+    pdf.setFontSize(8)
+    pdf.setTextColor(150, 90, 40)
+    pdf.text(
+      'Informasi terbatas untuk Guest. Masuk dengan akun untuk data lengkap.',
+      margin,
+      y
+    )
+    pdf.setTextColor(0, 0, 0)
+
+    y += 7
+  }
+
+  if (!rows.length) {
+    pdf.setFont('helvetica', 'normal')
+    pdf.setFontSize(9)
+    pdf.text(
+      'Tidak terdapat atribut yang dapat ditampilkan.',
+      margin,
+      y
+    )
+  }
+
+  rows.forEach(([key, value]) => {
+    const label = key.replaceAll('_', ' ')
+    const valueLines = pdf.splitTextToSize(
+      String(value),
+      contentWidth * 0.62
+    )
+    const labelLines = pdf.splitTextToSize(
+      label,
+      contentWidth * 0.30
+    )
+
+    const rowHeight =
+      Math.max(labelLines.length, valueLines.length) * 5 + 4
+
+    ensureSpace(rowHeight)
+
+    pdf.setFont('helvetica', 'bold')
+    pdf.setFontSize(9)
+    pdf.text(labelLines, margin, y)
+
+    pdf.setFont('helvetica', 'normal')
+    pdf.text(valueLines, margin + contentWidth * 0.36, y)
+
+    y += rowHeight
+
+    pdf.setDrawColor(225, 225, 225)
+    pdf.line(margin, y - 2, pageWidth - margin, y - 2)
+  })
+
+  const parcelId = restricted
+    ? 'persil'
+    : properties.Nomor_persil ||
+    properties.nomor_persil ||
+    properties.NOP ||
+    properties.nop ||
+    'persil'
+
+  const safeName = String(parcelId).replace(
+    /[^a-zA-Z0-9_-]/g,
+    '_'
+  )
+
+  pdf.save(`Informasi_Persil_${safeName}.pdf`)
+}
+
+
+/* =================================
+   POPUP INFORMASI PERSIL
+================================= */
+
+
+function PersilPopup({
+  onSelectParcel,
+  onAnalyzeParcel,
+  searchResultFeature,
+  isVisible,
+  restricted = false
+}) {
+  const map = useMap()
+  const requestId = useRef(0)
+
+  const [popupPosition, setPopupPosition] = useState(null)
+  const [properties, setProperties] = useState(null)
+  const [highlight, setHighlight] = useState(null)
+
+  // Reset informasi ketika layer persil tidak aktif
+  useEffect(() => {
+    if (!isVisible) {
+      requestId.current += 1
+      setPopupPosition(null)
+      setProperties(null)
+      setHighlight(null)
+      onSelectParcel(null)
+      onAnalyzeParcel(null)
+    }
+  }, [isVisible, onSelectParcel, onAnalyzeParcel])
+
+  // Menampilkan persil hasil pencarian NOP
+  useEffect(() => {
+    if (!isVisible || !searchResultFeature) return
+
+    const parcelProperties = searchResultFeature.properties || {}
+    const parcelLayer = L.geoJSON(searchResultFeature)
+    const bounds = parcelLayer.getBounds()
+
+    if (!bounds.isValid()) return
+
+    const center = bounds.getCenter()
+
+    map.flyToBounds(bounds, {
+      padding: [70, 70],
+      maxZoom: 18,
+      duration: 1.2
+    })
+
+    setProperties(parcelProperties)
+    setPopupPosition(center)
+    setHighlight(searchResultFeature.geometry || null)
+    onSelectParcel(parcelProperties)
+
+    onAnalyzeParcel(
+      analyzeParcelGeometry(searchResultFeature)
+    )
+  }, [
+    searchResultFeature,
+    map,
+    onSelectParcel,
+    onAnalyzeParcel,
+    isVisible
+  ])
+
+  const closePopup = () => {
+    setPopupPosition(null)
+    setProperties(null)
+    setHighlight(null)
+    onSelectParcel(null)
+    onAnalyzeParcel(null)
+  }
+
+  useMapEvents({
+    async click(e) {
+      if (!isVisible) return
+
+      if (
+        map.pm?.globalDrawModeEnabled?.() ||
+        map.pm?.globalEditModeEnabled?.() ||
+        map.pm?.globalRemovalModeEnabled?.()
+      ) {
+        return
+      }
+
+      const currentRequest = ++requestId.current
+
+      setPopupPosition(null)
+      setProperties(null)
+      setHighlight(null)
+      onSelectParcel(null)
+      onAnalyzeParcel(null)
+
+      const size = map.getSize()
+      const bounds = map.getBounds()
+
+      const sw = L.CRS.EPSG3857.project(bounds.getSouthWest())
+      const ne = L.CRS.EPSG3857.project(bounds.getNorthEast())
+
+      const bbox = [sw.x, sw.y, ne.x, ne.y].join(',')
+      const pixel = map.latLngToContainerPoint(e.latlng)
+
+      const params = new URLSearchParams({
+        SERVICE: 'WMS',
+        VERSION: '1.1.1',
+        REQUEST: 'GetFeatureInfo',
+        SRS: 'EPSG:3857',
+        BBOX: bbox,
+        WIDTH: String(size.x),
+        HEIGHT: String(size.y),
+        LAYERS: PERSIL_LAYER,
+        QUERY_LAYERS: PERSIL_LAYER,
+        INFO_FORMAT: 'application/json',
+        FEATURE_COUNT: '1',
+        X: String(Math.round(pixel.x)),
+        Y: String(Math.round(pixel.y))
+      })
+
+      try {
+        const response = await fetch(
+          `${GEOSERVER_URL}?${params.toString()}`
+        )
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`)
+        }
+
+        const result = await response.json()
+
+        if (
+          currentRequest !== requestId.current ||
+          !isVisible
+        ) {
+          return
+        }
+
+        if (
+          !Array.isArray(result.features) ||
+          result.features.length === 0
+        ) {
+          return
+        }
+
+        const parcelFeature = result.features[0]
+        const parcelProperties = parcelFeature.properties || {}
+
+        if (Object.keys(parcelProperties).length === 0) {
+          return
+        }
+
+        setProperties(parcelProperties)
+        setPopupPosition(e.latlng)
+        onSelectParcel(parcelProperties)
+
+        // Sorot bidang yang diklik (geometri harus berupa lat-lon)
+        const clickedRings = getPolygonRings(parcelFeature.geometry)
+
+        if (clickedRings.length && isLngLat(clickedRings[0][0])) {
+          setHighlight(parcelFeature.geometry)
+        } else {
+          fetchParcelGeometry(parcelProperties)
+            .then(geometry => {
+              if (currentRequest === requestId.current && geometry) {
+                setHighlight(geometry)
+              }
+            })
+            .catch(error => {
+              console.error('Sorot persil:', error)
+            })
+        }
+
+        let geometryFeature = parcelFeature
+
+        // Ambil geometri melalui WFS jika GetFeatureInfo
+        // tidak mengembalikan geometri persil.
+        if (!geometryFeature.geometry) {
+          const nopKey = Object.keys(parcelProperties).find(
+            key => key.toLowerCase() === 'nop'
+          )
+
+          const nop = nopKey
+            ? String(parcelProperties[nopKey]).replace(/'/g, "''")
+            : null
+
+          if (nop) {
+            const wfsParams = new URLSearchParams({
+              service: 'WFS',
+              version: '1.1.0',
+              request: 'GetFeature',
+              typeName: PERSIL_LAYER,
+              outputFormat: 'application/json',
+              srsName: 'EPSG:4326',
+              maxFeatures: '1',
+              CQL_FILTER: `nop='${nop}'`
+            })
+
+            const wfsResponse = await fetch(
+              `/geoserver/wfs?${wfsParams.toString()}`
+            )
+
+            if (wfsResponse.ok) {
+              const wfsResult = await wfsResponse.json()
+              geometryFeature =
+                wfsResult.features?.[0] || geometryFeature
+            }
+          }
+        }
+
+        if (currentRequest !== requestId.current) return
+
+        onAnalyzeParcel(
+          analyzeParcelGeometry(geometryFeature)
+        )
+      } catch (error) {
+        if (currentRequest !== requestId.current) return
+
+        console.error('GetFeatureInfo Persil:', error)
+        onAnalyzeParcel(null)
+      }
+    }
+  })
+
+  const excludedFields = [
+    'geom',
+    'geometry',
+    'the_geom',
+    'shape',
+    'nop'
+  ]
+
+  const nopKeys = [
+    'nop',
+    'NOP',
+    'Nomor_NOP',
+    'nomor_nop',
+    'Nomor_Objek_Pajak',
+    'nomor_objek_pajak',
+    'Nomor_Objek_Pajak_NOP',
+    'No_NOP'
+  ]
+
+  const nopKey = nopKeys.find(key =>
+    properties &&
+    properties[key] !== null &&
+    properties[key] !== undefined &&
+    String(properties[key]).trim() !== ''
+  )
+
+  const visibleProperties = Object.entries(
+    properties || {}
+  ).filter(([key, value]) =>
+    value !== null &&
+    value !== undefined &&
+    value !== '' &&
+    !excludedFields.includes(key.toLowerCase()) &&
+    (!restricted || isGuestVisibleField(key))
+  )
+
+  if (!isVisible || !popupPosition || !properties) {
+    return null
+  }
+
+  return (
+    <>
+      {highlight && (
+        <GeoJSON
+          key={`highlight-${popupPosition.lat}-${popupPosition.lng}`}
+          data={highlight}
+          style={{
+            className: 'parcel-selected-highlight',
+            color: '#d97706',
+            weight: 3,
+            fillColor: '#f59e0b',
+            fillOpacity: 0.25
+          }}
+        />
+      )}
+
+    <Popup
+      position={popupPosition}
+      maxWidth={340}
+      minWidth={250}
+      autoPan
+      closeOnClick={false}
+      closeButton
+      eventHandlers={{
+        remove: closePopup
+      }}
+    >
+      <div className="parcel-feature-popup">
+        <div className="parcel-popup-content">
+          {nopKey && !restricted && (
+            <div className="parcel-popup-row parcel-popup-nop">
+              <span>Nomor Objek Pajak (NOP)</span>
+              <strong>{String(properties[nopKey])}</strong>
+            </div>
+          )}
+
+          {visibleProperties.length > 0 ? (
+            visibleProperties.map(([key, value]) => (
+              <div className="parcel-popup-row" key={key}>
+                <span>{key.replaceAll('_', ' ')}</span>
+                <strong>{String(value)}</strong>
+              </div>
+            ))
+          ) : !nopKey || restricted ? (
+            <div className="parcel-popup-message">
+              Atribut persil belum tersedia.
+            </div>
+          ) : null}
+
+          {restricted && (
+            <div
+              style={{
+                marginTop: '10px',
+                padding: '9px 11px',
+                borderRadius: '8px',
+                background: '#fff7ec',
+                color: '#8a5a1f',
+                fontSize: '11px',
+                lineHeight: 1.6
+              }}
+            >
+              Informasi terbatas untuk Guest. NOP, nilai pajak, dan
+              data pertanahan lengkap tersedia setelah{' '}
+              <Link
+                to="/login"
+                style={{ color: '#176b50', fontWeight: 700 }}
+              >
+                masuk atau daftar
+              </Link>
+              .
+            </div>
+          )}
+        </div>
+      </div>
+    </Popup>
+    </>
+  )
+}
+
+
+/* =================================
+   POPUP TOPONIMI & PENGGUNAAN LAHAN
+================================= */
+
+// Cek apakah geometri (titik/garis/bidang) berada dalam format lat-lon
+function isLngLatGeometry(geometry) {
+  let coordinate = geometry?.coordinates
+
+  while (Array.isArray(coordinate) && Array.isArray(coordinate[0])) {
+    coordinate = coordinate[0]
+  }
+
+  return isLngLat(coordinate)
+}
+
+// Mengambil geometri fitur (EPSG:4326) dari GeoServer berdasarkan ID fitur
+async function fetchLayerGeometries(typeName, featureIds) {
+  if (!featureIds.length) return []
+
+  const params = new URLSearchParams({
+    service: 'WFS',
+    version: '1.1.0',
+    request: 'GetFeature',
+    typeName,
+    outputFormat: 'application/json',
+    srsName: 'EPSG:4326',
+    featureID: featureIds.join(',')
+  })
+
+  const response = await fetch(
+    `/geoserver/wfs?${params.toString()}`
+  )
+
+  if (!response.ok) return []
+
+  const result = await response.json()
+
+  return (result.features || [])
+    .map(feature => feature.geometry)
+    .filter(isLngLatGeometry)
+}
+
+function SpatialInfoPopup({ activeLayers }) {
+  const map = useMap()
+
+  const [popupPosition, setPopupPosition] = useState(null)
+  const [popupData, setPopupData] = useState([])
+  const [highlights, setHighlights] = useState([])
+  const [loading, setLoading] = useState(false)
+
+  const requestId = useRef(0)
+
+  const targetLayers = activeLayers.filter(layer =>
+    ['toponim', 'penggunaan'].includes(layer.id) &&
+    layer.wmsLayerName
+  )
+
+  useMapEvents({
+    async click(e) {
+      if (targetLayers.length === 0) return
+
+      if (
+        map.pm?.globalDrawModeEnabled?.() ||
+        map.pm?.globalEditModeEnabled?.() ||
+        map.pm?.globalRemovalModeEnabled?.()
+      ) {
+        return
+      }
+
+      const currentRequest = ++requestId.current
+
+      setPopupPosition(null)
+      setPopupData([])
+      setHighlights([])
+      setLoading(true)
+
+      const size = map.getSize()
+      const bounds = map.getBounds()
+
+      const sw = L.CRS.EPSG3857.project(bounds.getSouthWest())
+      const ne = L.CRS.EPSG3857.project(bounds.getNorthEast())
+
+      const bbox = [sw.x, sw.y, ne.x, ne.y].join(',')
+      const pixel = map.latLngToContainerPoint(e.latlng)
+
+      try {
+        const results = await Promise.all(
+          targetLayers.map(async layer => {
+            const params = new URLSearchParams({
+              SERVICE: 'WMS',
+              VERSION: '1.1.1',
+              REQUEST: 'GetFeatureInfo',
+              SRS: 'EPSG:3857',
+              BBOX: bbox,
+              WIDTH: String(size.x),
+              HEIGHT: String(size.y),
+              LAYERS: layer.wmsLayerName,
+              QUERY_LAYERS: layer.wmsLayerName,
+              INFO_FORMAT: 'application/json',
+              FEATURE_COUNT: '5',
+              X: String(Math.round(pixel.x)),
+              Y: String(Math.round(pixel.y)),
+              BUFFER: '10'
+            })
+
+            try {
+              const response = await fetch(
+                `${GEOSERVER_URL}?${params.toString()}`
+              )
+
+              if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`)
+              }
+
+              const result = await response.json()
+
+              return (result.features || []).map(feature => ({
+                layerName: layer.name,
+                layerId: layer.id,
+                wmsLayerName: layer.wmsLayerName,
+                featureId: feature.id,
+                inlineGeometry: feature.geometry,
+                properties: feature.properties || {}
+              }))
+            } catch (error) {
+              console.error(
+                `GetFeatureInfo ${layer.name}:`,
+                error
+              )
+
+              return []
+            }
+          })
+        )
+
+        if (currentRequest !== requestId.current) return
+
+        const features = results.flat().filter(item =>
+          Object.keys(item.properties).length > 0
+        )
+
+        setPopupData(features)
+        setPopupPosition(
+          features.length > 0 ? e.latlng : null
+        )
+
+        // Sorot objek yang diklik (penggunaan lahan & toponim)
+        const idsByLayer = {}
+        const inlineGeometries = []
+
+        features.forEach(item => {
+          if (item.featureId) {
+            if (!idsByLayer[item.wmsLayerName]) {
+              idsByLayer[item.wmsLayerName] = []
+            }
+
+            idsByLayer[item.wmsLayerName].push(item.featureId)
+          } else if (isLngLatGeometry(item.inlineGeometry)) {
+            inlineGeometries.push(item.inlineGeometry)
+          }
+        })
+
+        Promise.all(
+          Object.entries(idsByLayer).map(([typeName, ids]) =>
+            fetchLayerGeometries(typeName, ids).catch(error => {
+              console.error('Sorot objek spasial:', error)
+              return []
+            })
+          )
+        ).then(groups => {
+          if (currentRequest !== requestId.current) return
+
+          setHighlights([...groups.flat(), ...inlineGeometries])
+        })
+      } finally {
+        if (currentRequest === requestId.current) {
+          setLoading(false)
+        }
+      }
+    }
+  })
+
+  if (!popupPosition) return null
+
+  return (
+    <>
+      {highlights.map((geometry, index) => (
+        <GeoJSON
+          key={`spatial-highlight-${index}-${popupPosition.lat}-${popupPosition.lng}`}
+          data={geometry}
+          style={{
+            className: 'parcel-selected-highlight',
+            color: '#d97706',
+            weight: 3,
+            fillColor: '#f59e0b',
+            fillOpacity: 0.25
+          }}
+          pointToLayer={(feature, latlng) =>
+            L.circleMarker(latlng, {
+              className: 'parcel-selected-highlight',
+              radius: 11,
+              color: '#d97706',
+              weight: 3,
+              fillColor: '#f59e0b',
+              fillOpacity: 0.3
+            })
+          }
+        />
+      ))}
+
+    <Popup
+      position={popupPosition}
+      maxWidth={360}
+      minWidth={260}
+      autoPan
+      closeButton
+      closeOnClick={false}
+      eventHandlers={{
+        remove: () => {
+          setPopupPosition(null)
+          setHighlights([])
+        }
+      }}
+    >
+      <div className="parcel-feature-popup">
+        {loading ? (
+          <div className="parcel-popup-message">
+            Memuat informasi...
+          </div>
+        ) : popupData.length > 0 ? (
+          popupData.map((item, index) => {
+            const excludedFields = [
+              'geom',
+              'geometry',
+              'the_geom',
+              'shape'
+            ]
+
+            const properties = Object.entries(
+              item.properties
+            ).filter(([key, value]) =>
+              value !== null &&
+              value !== undefined &&
+              value !== '' &&
+              !excludedFields.includes(key.toLowerCase())
+            )
+
+            return (
+              <div
+                className="parcel-spatial-popup-section"
+                key={`${item.layerId}-${index}`}
+              >
+                <div className="parcel-spatial-popup-heading">
+                  {item.layerName}
+                </div>
+
+                {properties.map(([key, value]) => (
+                  <div className="parcel-popup-row" key={key}>
+                    <span>{key.replaceAll('_', ' ')}</span>
+                    <strong>{String(value)}</strong>
+                  </div>
+                ))}
+              </div>
+            )
+          })
+        ) : (
+          <div className="parcel-popup-message">
+            Tidak ditemukan informasi pada lokasi ini.
+          </div>
+        )}
+      </div>
+    </Popup>
+    </>
+  )
+}
+
+
+/* =================================
+   SCALE BAR
+================================= */
+
+function MapScaleControl() {
+  const map = useMap()
+
+  useEffect(() => {
+    const scale = L.control.scale({
+      position: 'bottomleft',
+      metric: true,
+      imperial: false,
+      maxWidth: 120
+    })
+
+    scale.addTo(map)
+
+    return () => scale.remove()
+  }, [map])
+
+  return null
+}
+
+
+/* =================================
+   MAP RESET VIEW
+================================= */
+
+function MapResetView({ resetKey }) {
+  const map = useMap()
+
+  useEffect(() => {
+    // Lewati render pertama, hanya jalan saat tombol Reset ditekan
+    if (resetKey === 0) return
+
+    map.closePopup()
+    map.pm?.disableDraw()
+
+    map.flyTo(INITIAL_CENTER, INITIAL_ZOOM, {
+      duration: 1
+    })
+  }, [resetKey, map])
+
+  return null
+}
+
+
+/* =================================
+   MAP RESIZE HANDLER
+================================= */
+
+function MapResizeHandler() {
+  const map = useMap()
+
+  useEffect(() => {
+    const mapContainer = map.getContainer()
+
+    const refreshMap = () => {
+      requestAnimationFrame(() => {
+        map.invalidateSize({
+          animate: false,
+          pan: false
+        })
+      })
+    }
+
+    const observer = new ResizeObserver(refreshMap)
+
+    observer.observe(mapContainer)
+    window.addEventListener('resize', refreshMap)
+
+    refreshMap()
+
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', refreshMap)
+    }
+  }, [map])
+
+  return null
+}
+
+
+/* =================================
+   MY LOCATION
+================================= */
+
+function LocationControl({ onStatus }) {
+  const map = useMap()
+
+  const [location, setLocation] = useState(null)
+  const [accuracy, setAccuracy] = useState(0)
+
+  useMapEvents({
+    locationfound(e) {
+      setLocation(e.latlng)
+      setAccuracy(e.accuracy)
+
+      onStatus(
+        `Lokasi ditemukan • Akurasi ±${Math.round(e.accuracy)} meter`
+      )
+
+      map.flyTo(
+        e.latlng,
+        Math.min(Math.max(map.getZoom(), 16), MAX_ZOOM),
+        { duration: 1.2 }
+      )
+    },
+
+    locationerror(e) {
+      onStatus(
+        e.message || 'Lokasi tidak dapat ditemukan.'
+      )
+    }
+  })
+
+  const handleLocate = () => {
+    if (!navigator.geolocation) {
+      onStatus('Browser tidak mendukung Geolocation.')
+      return
+    }
+
+    onStatus('Meminta izin akses lokasi...')
+
+    map.locate({
+      setView: false,
+      maxZoom: MAX_ZOOM,
+      enableHighAccuracy: true,
+      timeout: 15000,
+      maximumAge: 0
+    })
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="parcel-location-button"
+        onClick={handleLocate}
+        title="Tampilkan lokasi saya"
+        aria-label="Tampilkan lokasi saya"
+      >
+        <span className="location-button-icon">◎</span>
+        <span>Lokasi Saya</span>
+      </button>
+
+      {location && (
+        <>
+          <Circle
+            center={location}
+            radius={Math.max(accuracy, 15)}
+            pathOptions={{
+              color: '#36865a',
+              fillColor: '#5ebd82',
+              fillOpacity: 0.12,
+              weight: 1
+            }}
+          />
+
+          <CircleMarker
+            center={location}
+            radius={8}
+            pathOptions={{
+              color: '#ffffff',
+              weight: 3,
+              fillColor: '#16834b',
+              fillOpacity: 1
+            }}
+          />
+        </>
+      )}
+    </>
+  )
+}
+
+
+/* =================================
+   LAYER MANAGEMENT
+================================= */
+
+function LayerManagement({
+  layers,
+  setLayers,
+  showPanel,
+  setShowPanel,
+  moveLayer
+}) {
+  // Grup dibuat langsung dari data layers.
+  // Dengan begitu, tidak ada lagi variabel layerGroups
+  // yang belum dideklarasikan.
+  const layerGroups = getLayerGroups(layers)
+
+  const [expandedGroups, setExpandedGroups] = useState({})
+  const [selectedInfo, setSelectedInfo] = useState(null)
+
+  const toggleGroup = group => {
+    setExpandedGroups(prev => ({
+      ...prev,
+      [group]: prev[group] === false
+    }))
+  }
+
+  const toggleLayer = id => {
+    setLayers(prev => prev.map(layer =>
+      layer.id === id
+        ? { ...layer, visible: !layer.visible }
+        : layer
+    ))
+  }
+
+  const changeOpacity = (id, value) => {
+    setLayers(prev => prev.map(layer =>
+      layer.id === id
+        ? { ...layer, opacity: Number(value) }
+        : layer
+    ))
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className={`parcel-layer-toggle ${showPanel ? 'active' : ''}`}
+        onClick={() => setShowPanel(prev => !prev)}
+      >
+        <span>▤</span>
+        <span>Kelola Layer</span>
+        <span className="layer-toggle-count">
+          {layers.filter(
+            layer => layer.available && layer.visible
+          ).length}
+        </span>
+      </button>
+
+      {showPanel && (
+        <div
+          className="parcel-layer-panel"
+          onPointerDown={e => e.stopPropagation()}
+          onMouseDown={e => e.stopPropagation()}
+          onClick={e => e.stopPropagation()}
+        >
+          <div className="parcel-layer-panel-header">
+            <div>
+              <span className="layer-panel-eyebrow">
+                LANDWISE CONTROL
+              </span>
+              <h3>Pengelolaan Layer</h3>
+              <p>Atur tampilan dan informasi data spasial.</p>
+            </div>
+
+            <button
+              type="button"
+              className="layer-close-button"
+              onClick={() => setShowPanel(false)}
+            >
+              ×
+            </button>
+          </div>
+
+          <div className="layer-panel-summary">
+            <div>
+              <strong>{layers.length}</strong>
+              <span>Total Layer</span>
+            </div>
+
+            <div>
+              <strong>
+                {layers.filter(layer => layer.available).length}
+              </strong>
+              <span>Tersedia</span>
+            </div>
+
+            <div>
+              <strong>
+                {layers.filter(layer => !layer.available).length}
+              </strong>
+              <span>Belum tersedia</span>
+            </div>
+          </div>
+
+          <div className="parcel-layer-list">
+            {layerGroups.map(group => {
+              const groupLayers = layers.filter(
+                layer => layer.group === group
+              )
+
+              const isExpanded = expandedGroups[group] !== false
+
+              return (
+                <div
+                  className="parcel-layer-group"
+                  key={group}
+                >
+                  <button
+                    type="button"
+                    className="parcel-layer-group-title"
+                    onClick={() => toggleGroup(group)}
+                  >
+                    <span className="group-chevron">
+                      {isExpanded ? '⌄' : '›'}
+                    </span>
+
+                    <strong>{group}</strong>
+
+                    <span className="group-layer-count">
+                      {groupLayers.length}
+                    </span>
+                  </button>
+
+                  {isExpanded && (
+                    <div className="parcel-layer-group-content">
+                      {groupLayers.map(layer => {
+                        const layerIndex = layers.findIndex(
+                          item => item.id === layer.id
+                        )
+
+                        return (
+                          <div
+                            className="parcel-layer-item"
+                            key={layer.id}
+                          >
+                            <div className="layer-item-main">
+                              <label className="layer-checkbox-label">
+                                <input
+                                  type="checkbox"
+                                  checked={layer.visible}
+                                  disabled={!layer.available}
+                                  onChange={() => toggleLayer(layer.id)}
+                                />
+
+                                <span
+                                  className="layer-symbol"
+                                  style={{
+                                    background: layer.color,
+                                    borderRadius:
+                                      layer.type === 'Point'
+                                        ? '50%'
+                                        : '3px'
+                                  }}
+                                />
+
+                                <span className="layer-name">
+                                  {layer.name}
+                                </span>
+                              </label>
+
+                              <div className="layer-item-actions">
+                                <button
+                                  type="button"
+                                  title="Naikkan layer"
+                                  disabled={layerIndex <= 0}
+                                  onClick={e => {
+                                    e.preventDefault()
+                                    e.stopPropagation()
+                                    moveLayer(layer.id, -1)
+                                  }}
+                                >
+                                  ↑
+                                </button>
+
+                                <button
+                                  type="button"
+                                  title="Turunkan layer"
+                                  disabled={
+                                    layerIndex < 0 ||
+                                    layerIndex >= layers.length - 1
+                                  }
+                                  onClick={e => {
+                                    e.preventDefault()
+                                    e.stopPropagation()
+                                    moveLayer(layer.id, 1)
+                                  }}
+                                >
+                                  ↓
+                                </button>
+
+                                <button
+                                  type="button"
+                                  title="Informasi layer"
+                                  className={
+                                    selectedInfo === layer.id
+                                      ? 'selected'
+                                      : ''
+                                  }
+                                  onClick={e => {
+                                    e.preventDefault()
+                                    e.stopPropagation()
+
+                                    setSelectedInfo(
+                                      selectedInfo === layer.id
+                                        ? null
+                                        : layer.id
+                                    )
+                                  }}
+                                >
+                                  ⓘ
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="layer-item-meta">
+                              <span>{layer.type}</span>
+
+                              <span
+                                className={
+                                  layer.available
+                                    ? 'layer-availability available'
+                                    : 'layer-availability pending'
+                                }
+                              >
+                                {layer.available
+                                  ? 'Tersedia'
+                                  : 'Belum tersedia'}
+                              </span>
+                            </div>
+
+                            <div className="layer-opacity-control">
+                              <label>
+                                Transparansi
+                                <strong>{layer.opacity}%</strong>
+                              </label>
+
+                              <input
+                                type="range"
+                                min="0"
+                                max="100"
+                                step="5"
+                                value={layer.opacity}
+                                disabled={!layer.available}
+                                onChange={e =>
+                                  changeOpacity(
+                                    layer.id,
+                                    e.target.value
+                                  )
+                                }
+                              />
+                            </div>
+
+                            {selectedInfo === layer.id && (
+                              <div className="layer-information">
+                                <div>
+                                  <span>Sumber Data</span>
+                                  <strong>{layer.source}</strong>
+                                </div>
+
+                                <div>
+                                  <span>Tahun Data</span>
+                                  <strong>{layer.year}</strong>
+                                </div>
+
+                                <div>
+                                  <span>Sistem Koordinat</span>
+                                  <strong>{layer.crs}</strong>
+                                </div>
+
+                                <div>
+                                  <span>Tipe Geometri</span>
+                                  <strong>{layer.type}</strong>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+
+          <div className="layer-panel-footer">
+            <span className="layer-pending-dot"></span>
+            Layer yang belum tersedia belum dapat ditampilkan pada peta.
+          </div>
+        </div>
+      )}
+    </>
+  )
+}
+
+
+function ParcelAnalysisPanel({ analysis, selectedParcel }) {
+  const getParcelValue = (keys) => {
+    if (!selectedParcel) return '-'
+
+    const key = keys.find(
+      item => selectedParcel[item] !== undefined &&
+        selectedParcel[item] !== null &&
+        selectedParcel[item] !== ''
+    )
+
+    return key ? String(selectedParcel[key]) : '-'
+  }
+
+  return (
+    <aside className="parcel-analysis-panel">
+      <div className="parcel-analysis-header">
+        <div>
+          <span>LANDWISE SPATIAL ANALYSIS</span>
+          <h3>Analisis Spasial</h3>
+          <p>Informasi geometris bidang tanah terpilih.</p>
+        </div>
+      </div>
+
+      {!selectedParcel ? (
+        <div className="parcel-analysis-empty">
+          <span>⌖</span>
+          <strong>Belum Ada Persil Dipilih</strong>
+          <p>
+            Klik bidang tanah pada peta atau cari menggunakan
+            NOP untuk melihat hasil analisis.
+          </p>
+        </div>
+      ) : (
+        <>
+          <div className="parcel-analysis-identity">
+            <span>Nomor Objek Pajak (NOP)</span>
+            <strong>
+              {getParcelValue(['nop', 'NOP', 'Nomor_NOP'])}
+            </strong>
+          </div>
+
+          <div className="parcel-analysis-section">
+            <h4>Identitas Persil</h4>
+
+            <div className="parcel-analysis-row">
+              <span>Nomor Persil</span>
+              <strong>
+                {getParcelValue(['nomor_persil', 'Nomor_persil'])}
+              </strong>
+            </div>
+
+            <div className="parcel-analysis-row">
+              <span>Luas Atribut</span>
+              <strong>
+                {getParcelValue(['luas_tanah', 'Luas_tanah'])}
+              </strong>
+            </div>
+          </div>
+
+          <div className="parcel-analysis-section">
+            <h4>Analisis Geometri</h4>
+
+            {!analysis ? (
+              <p className="parcel-analysis-unavailable">
+                Geometri persil belum berhasil dianalisis.
+              </p>
+            ) : (
+              <>
+                <div className="parcel-analysis-metric">
+                  <span>Luas Geometris</span>
+                  <strong>
+                    {(analysis.area / 10000).toFixed(4)} ha
+                  </strong>
+                  <small>
+                    {analysis.area.toLocaleString('id-ID', {
+                      maximumFractionDigits: 2
+                    })} m²
+                  </small>
+                </div>
+
+                <div className="parcel-analysis-metric">
+                  <span>Keliling Persil</span>
+                  <strong>
+                    {(analysis.perimeter * 1000).toFixed(2)} m
+                  </strong>
+                </div>
+
+                <div className="parcel-analysis-section">
+                  <h4>Koordinat Titik Pusat</h4>
+
+                  <div className="parcel-analysis-row">
+                    <span>Longitude</span>
+                    <strong>
+                      {analysis.centroid.longitude.toFixed(6)}
+                    </strong>
+                  </div>
+
+                  <div className="parcel-analysis-row">
+                    <span>Latitude</span>
+                    <strong>
+                      {analysis.centroid.latitude.toFixed(6)}
+                    </strong>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        </>
+      )}
+    </aside>
+  )
+}
+
+
+/* =================================
+   MAIN PAGE
+================================= */
+
+function PetaPersil() {
+  const [search, setSearch] = useState('')
+  const [searchResults, setSearchResults] = useState([])
+  const [searchLoading, setSearchLoading] = useState(false)
+  const [showSearchResults, setShowSearchResults] = useState(false)
+  const [searchResultFeature, setSearchResultFeature] = useState(null)
+
+  const [showLegend, setShowLegend] = useState(true)
+  const [showLayerPanel, setShowLayerPanel] = useState(false)
+
+  const [basemap, setBasemap] = useState('osm')
+  const [coordinates, setCoordinates] = useState(null)
+  const [locationMessage, setLocationMessage] = useState('')
+  const [selectedParcel, setSelectedParcel] = useState(null)
+const [selectedParcelAnalysis, setSelectedParcelAnalysis] = useState(null)
+  const [uploadedLayers, setUploadedLayers] = useState([])
+  const { isGuest } = useAuth()
+  const [resetKey, setResetKey] = useState(0)
+  const [pdfLoading, setPdfLoading] = useState(false)
+
+  const [layers, setLayers] = useState(
+    initialLayers.map(layer => ({ ...layer }))
+  )
+
+  const basemaps = {
+    osm: {
+      name: 'OpenStreetMap',
+      url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+      attribution: '&copy; OpenStreetMap contributors'
+    },
+
+    satellite: {
+      name: 'Satellite',
+      url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      attribution: 'Tiles &copy; Esri'
+    }
+  }
+
+  const activeLayers = layers.filter(
+    layer => layer.available && layer.visible
+  )
+
+  const handleSearch = async event => {
+    event?.preventDefault()
+
+    const keyword = search.trim()
+    if (!keyword) return
+
+    setSearchLoading(true)
+    setShowSearchResults(true)
+
+    try {
+      const safeKeyword = keyword.replace(/'/g, "''")
+
+      const params = new URLSearchParams({
+        service: 'WFS',
+        version: '1.1.0',
+        request: 'GetFeature',
+        typeName: PERSIL_LAYER,
+        outputFormat: 'application/json',
+        srsName: 'EPSG:4326',
+        maxFeatures: '1',
+        CQL_FILTER: `nop='${safeKeyword}'`
+      })
+
+      const response = await fetch(
+        `/geoserver/wfs?${params.toString()}`
+      )
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`)
+      }
+
+      const result = await response.json()
+      const feature = result.features?.[0]
+
+      if (!feature) {
+        setSearchResults([])
+        alert('Persil dengan NOP tersebut tidak ditemukan.')
+        return
+      }
+
+      setSearchResults([feature])
+      setSearchResultFeature(null)
+
+      setTimeout(() => {
+        setSearchResultFeature(feature)
+      }, 50)
+    } catch (error) {
+      console.error('Pencarian persil:', error)
+      alert('Pencarian gagal. Periksa koneksi GeoServer.')
+    } finally {
+      setSearchLoading(false)
+    }
+  }
+
+  const selectSearchResult = feature => {
+    setSearchResultFeature(feature)
+    setSearch(
+      feature.properties?.nop ||
+      feature.properties?.NOP ||
+      ''
+    )
+    setShowSearchResults(false)
+    setSearchResults([])
+  }
+
+  const handleDownloadPDF = async () => {
+    if (!selectedParcel || pdfLoading) return
+
+    setPdfLoading(true)
+
+    try {
+      await downloadParcelPDF(
+        selectedParcel,
+        selectedParcelAnalysis,
+        basemap,
+        isGuest
+      )
+    } catch (error) {
+      console.error('Unduh PDF persil:', error)
+      alert('PDF gagal dibuat. Silakan coba lagi.')
+    } finally {
+      setPdfLoading(false)
+    }
+  }
+
+  // Mengembalikan peta dan semua pengaturan ke kondisi awal
+  const handleResetAll = () => {
+    setSearch('')
+    setSearchResults([])
+    setShowSearchResults(false)
+    setSearchResultFeature(null)
+
+    setSelectedParcel(null)
+    setSelectedParcelAnalysis(null)
+
+    setUploadedLayers([])
+    setLayers(initialLayers.map(layer => ({ ...layer })))
+
+    setBasemap('osm')
+    setShowLegend(true)
+    setShowLayerPanel(false)
+
+    setCoordinates(null)
+    setLocationMessage('')
+
+    // Remount komponen peta yang punya state internal
+    // (popup, alat ukur, marker lokasi, panel layer)
+    setResetKey(prev => prev + 1)
+  }
+
+  // Mengubah urutan layer dalam array utama.
+  // Index yang lebih kecil akan ditampilkan di atas.
+  const moveLayer = (id, direction) => {
+    setLayers(prev => {
+      const currentIndex = prev.findIndex(
+        layer => layer.id === id
+      )
+
+      const targetIndex = currentIndex + direction
+
+      if (
+        currentIndex < 0 ||
+        targetIndex < 0 ||
+        targetIndex >= prev.length
+      ) {
+        return prev
+      }
+
+      const updated = [...prev]
+
+      ;[updated[currentIndex], updated[targetIndex]] = [
+        updated[targetIndex],
+        updated[currentIndex]
+      ]
+
+      return updated
+    })
+  }
+
+  return (
+    <div className="parcel-page">
+      <div className="parcel-map-container">
+        
+
+        <MapContainer
+          center={INITIAL_CENTER}
+          zoom={INITIAL_ZOOM}
+          minZoom={MIN_ZOOM}
+          maxZoom={MAX_ZOOM}
+          scrollWheelZoom
+          zoomControl={false}
+          className="parcel-leaflet-map"
+        >
+          <TileLayer
+            key={basemap}
+            attribution={basemaps[basemap].attribution}
+            url={basemaps[basemap].url}
+            maxNativeZoom={19}
+            maxZoom={MAX_ZOOM}
+          />
+
+          {activeLayers.map((layer, index) => (
+            layer.wmsLayerName ? (
+              <WMSTileLayer
+                key={`wms-${layer.id}`}
+                url={GEOSERVER_URL}
+                layers={layer.wmsLayerName}
+                format="image/png"
+                transparent
+                version="1.1.1"
+                opacity={layer.opacity / 100}
+                zIndex={400 + activeLayers.length - index}
+                maxZoom={MAX_ZOOM}
+                updateWhenZooming={false}
+                updateWhenIdle
+                keepBuffer={3}
+              />
+            ) : null
+          ))}
+
+          {uploadedLayers.map(layer => (
+            <GeoJSON
+              key={layer.id}
+              data={layer.data}
+              style={{
+                color: '#2878c8',
+                weight: 2,
+                fillColor: '#64a6dc',
+                fillOpacity: 0.2
+              }}
+              pointToLayer={(feature, latlng) =>
+                L.circleMarker(latlng, {
+                  radius: 6,
+                  color: '#2878c8',
+                  fillColor: '#64a6dc',
+                  fillOpacity: 0.9
+                })
+              }
+            />
+          ))}
+
+          <MapResizeHandler />
+          <MapResetView resetKey={resetKey} />
+          <ZoomControl position="bottomright" />
+
+          <CoordinateTracker
+            setCoordinates={setCoordinates}
+          />
+
+          <PersilPopup
+  key={`persil-${resetKey}`}
+  onSelectParcel={setSelectedParcel}
+  onAnalyzeParcel={setSelectedParcelAnalysis}
+  searchResultFeature={searchResultFeature}
+  restricted={isGuest}
+  isVisible={activeLayers.some(
+    layer => layer.id === 'persil'
+  )}
+/>
+
+          <SpatialInfoPopup
+            key={`spatial-${resetKey}`}
+            activeLayers={activeLayers}
+          />
+
+          <MapMeasurement key={`measure-${resetKey}`} />
+
+          <LocationControl
+            key={`location-${resetKey}`}
+            onStatus={setLocationMessage}
+          />
+
+          <MapScaleControl />
+        </MapContainer>
+
+
+        {/* TOOLBAR */}
+
+        <section className="parcel-toolbar parcel-map-toolbar">
+          <div className="parcel-search-wrapper">
+            <form
+              className="parcel-search"
+              onSubmit={handleSearch}
+            >
+              <span>⌕</span>
+
+              <input
+                type="text"
+                placeholder="Cari nomor persil atau NOP..."
+                value={search}
+                onChange={e => setSearch(e.target.value)}
+              />
+
+              <button
+                type="submit"
+                disabled={searchLoading || !search.trim()}
+              >
+                {searchLoading ? '...' : 'Cari'}
+              </button>
+            </form>
+
+            {showSearchResults && (
+              <div className="parcel-search-results">
+                {searchLoading ? (
+                  <div className="parcel-search-message">
+                    Mencari data persil...
+                  </div>
+                ) : searchResults.length > 0 ? (
+                  <>
+                    <div className="parcel-search-heading">
+                      Ditemukan {searchResults.length} bidang persil
+                    </div>
+
+                    {searchResults.map((feature, index) => {
+                      const props = feature.properties || {}
+
+                      return (
+                        <button
+                          type="button"
+                          className="parcel-search-result"
+                          key={`${props.id || props.nop || index}-${index}`}
+                          onClick={() => selectSearchResult(feature)}
+                        >
+                          <strong>
+                            {props.nop || 'NOP tidak tersedia'}
+                          </strong>
+
+                          <span>
+                            Luas: {props.luas_tanah || '-'}
+                          </span>
+
+                          <small>
+                            {props.penggunaan_tanah ||
+                              'Penggunaan tanah tidak tersedia'}
+                          </small>
+                        </button>
+                      )
+                    })}
+                  </>
+                ) : (
+                  <div className="parcel-search-message">
+                    Data persil dengan NOP tersebut tidak ditemukan.
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <UploadSpatialData
+            key={`upload-${resetKey}`}
+            onUpload={layer =>
+              setUploadedLayers(prev => [...prev, layer])
+            }
+            onReset={() => setUploadedLayers([])}
+            uploadCount={uploadedLayers.length}
+          />
+
+          <button
+            type="button"
+            className="parcel-toolbar-button"
+            disabled={!selectedParcel || pdfLoading}
+            title={
+              selectedParcel
+                ? 'Unduh informasi persil sebagai PDF'
+                : 'Pilih bidang tanah terlebih dahulu'
+            }
+            onClick={handleDownloadPDF}
+          >
+            {pdfLoading ? 'Menyiapkan PDF...' : '↓ PDF Info Persil'}
+          </button>
+
+          <button
+            type="button"
+            className="parcel-toolbar-button"
+            onClick={() => setShowLegend(prev => !prev)}
+          >
+            ☷ {showLegend
+              ? 'Sembunyikan Legenda'
+              : 'Legenda'}
+          </button>
+
+          <button
+            type="button"
+            className="parcel-toolbar-button"
+            onClick={handleResetAll}
+            title="Kembalikan peta dan semua pengaturan ke kondisi awal"
+          >
+            ↺ Reset
+          </button>
+        </section>
+
+
+        {/* NORTH ARROW */}
+
+        <div
+          className="parcel-north-arrow"
+          title="Arah utara peta"
+        >
+          <span className="north-label">N</span>
+
+          <svg
+            viewBox="0 0 32 42"
+            width="25"
+            height="34"
+            aria-hidden="true"
+          >
+            <path
+              d="M16 2 L27 35 L16 28 L5 35 Z"
+              fill="#315e46"
+            />
+            <path
+              d="M16 2 L16 28 L5 35 Z"
+              fill="#8fb79a"
+            />
+            <path
+              d="M16 28 L16 2"
+              stroke="white"
+              strokeWidth="1"
+            />
+          </svg>
+        </div>
+
+
+        {/* BASEMAP SWITCHER */}
+
+        <div className="parcel-map-controls">
+          <span className="parcel-map-control-label">
+            BASEMAP
+          </span>
+
+          <select
+            className="parcel-basemap-select"
+            value={basemap}
+            onChange={e => setBasemap(e.target.value)}
+          >
+            <option value="osm">OpenStreetMap</option>
+            <option value="satellite">Satellite</option>
+          </select>
+        </div>
+
+
+        {/* LAYER MANAGEMENT */}
+
+        <LayerManagement
+          key={`layers-${resetKey}`}
+          layers={layers}
+          setLayers={setLayers}
+          showPanel={showLayerPanel}
+          setShowPanel={setShowLayerPanel}
+          moveLayer={moveLayer}
+        />
+
+
+        {/* LEGENDA */}
+
+        {showLegend && (
+          <div className="parcel-legend">
+            <strong>Legenda Penggunaan Tanah</strong>
+
+            {activeLayers.map(layer => (
+              <div
+                className="parcel-legend-layer"
+                key={layer.id}
+              >
+                <span className="parcel-legend-layer-title">
+                  {layer.name}
+                </span>
+
+                {layer.wmsLayerName ? (
+                  <img
+                    className="parcel-geoserver-legend"
+                    src={getLegendUrl(layer.wmsLayerName)}
+                    alt={`Legenda ${layer.name}`}
+                    onError={e => {
+                      e.currentTarget.style.display = 'none'
+                    }}
+                  />
+                ) : (
+                  <div className="parcel-legend-item">
+                    <span
+                      className="legend-symbol legend-polygon"
+                      style={{
+                        backgroundColor: layer.color,
+                        opacity: layer.opacity / 100
+                      }}
+                    />
+
+                    <span>{layer.name}</span>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+
+        {/* LOCATION STATUS */}
+
+        {locationMessage && (
+          <div className="parcel-location-message">
+            <span className="parcel-status-dot"></span>
+            {locationMessage}
+          </div>
+        )}
+
+
+        {/* MAP STATUS BAR */}
+
+        <div className="parcel-map-statusbar">
+          <div className="parcel-status-item">
+            <span className="coordinate-live-dot"></span>
+
+            <strong>
+              {coordinates
+                ? `${coordinates.lat.toFixed(6)}, ${coordinates.lng.toFixed(6)}`
+                : 'Arahkan kursor ke peta'}
+            </strong>
+          </div>
+
+          <div className="parcel-status-item">
+            <strong>WGS 84 / EPSG:4326</strong>
+          </div>
+
+          <div className="parcel-status-item">
+            <strong>EPSG:3857</strong>
+          </div>
+
+          <div className="parcel-status-item">
+            <strong>{basemaps[basemap].name}</strong>
+          </div>
+        </div>
+
+            </div>
+    </div>
+  )
+}
+
+export default PetaPersil

@@ -1,0 +1,215 @@
+/* ==========================================
+   SPATIAL INSIGHTS (file baru, prefix "si-")
+   Warna mengikuti palet hijau AnalisisSpasial.css
+========================================== */
+
+/* Baris penuh di bawah peta + hasil analisis */
+.si-full-row {
+  margin-top: 16px;
+}
+
+.si-full-row:empty {
+  display: none;
+}
+
+.si-card {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid #e5ebe5;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #203329;
+}
+
+.si-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.si-label {
+  display: block;
+  color: #54816a;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.si-card-head h3 {
+  margin: 4px 0 0;
+  color: #31513a;
+  font-size: 14px;
+}
+
+.si-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.si-button {
+  padding: 8px 12px;
+  border: none;
+  border-radius: 8px;
+  background: #34764b;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: 0.2s;
+}
+
+.si-button:hover:not(:disabled) {
+  background: #285f3c;
+}
+
+.si-button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.si-button-ghost {
+  background: #eef4ef;
+  color: #34764b;
+}
+
+.si-button-ghost:hover:not(:disabled) {
+  background: #dfeae1;
+}
+
+.si-link-button {
+  border: none;
+  background: none;
+  color: #34764b;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+/* ---------- FILTER ---------- */
+
+.si-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.si-filter {
+  padding: 5px 10px;
+  border: 1px solid #dfe8e0;
+  border-radius: 999px;
+  background: #fff;
+  color: #5b6d61;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.si-filter.active {
+  border-color: #34764b;
+  background: #34764b;
+  color: #fff;
+}
+
+/* ---------- TEMUAN ---------- */
+
+.si-findings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 560px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.si-finding {
+  padding: 12px 14px;
+  border: 1px solid #e5ebe5;
+  border-left-width: 4px;
+  border-radius: 8px;
+  background: #fbfdfb;
+}
+
+.si-finding.si-penting {
+  border-left-color: #c0392b;
+  background: #fdf5f4;
+}
+
+.si-finding.si-perhatian {
+  border-left-color: #c9873e;
+  background: #fffaf3;
+}
+
+.si-finding.si-informasi {
+  border-left-color: #34764b;
+}
+
+.si-finding-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.si-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.si-penting .si-badge {
+  background: #c0392b;
+}
+
+.si-perhatian .si-badge {
+  background: #c9873e;
+}
+
+.si-informasi .si-badge {
+  background: #34764b;
+}
+
+.si-module {
+  color: #89948c;
+  font-size: 10px;
+}
+
+.si-finding h4 {
+  margin: 0 0 6px;
+  color: #24402e;
+  font-size: 13px;
+}
+
+.si-detail,
+.si-advice {
+  margin: 0 0 6px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #4a5c50;
+}
+
+.si-advice {
+  margin-bottom: 0;
+  color: #2f5a41;
+}
+
+.si-empty {
+  margin: 8px 0;
+  color: #89948c;
+  font-size: 12px;
+}
+
+.si-note {
+  margin: 14px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f0f6f1;
+  color: #4d7658;
+  font-size: 10px;
+  line-height: 1.6;
+}
