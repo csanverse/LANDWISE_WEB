@@ -5,3 +5,13 @@ __pycache__/
 .env
 .env.*
 !.env.example
+# Firebase Service Account
+backend/firebase-service-account.json
+
+# Firebase credentials
+firebase-service-account.json
+
+# Environment variables
+.env
+.env.*
+!.env.example

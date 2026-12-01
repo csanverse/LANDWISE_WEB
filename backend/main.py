@@ -1,14 +1,63 @@
-
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from database import engine, test_connection
+import firebase_admin
+from firebase_admin import credentials, auth
+import os
+from fastapi import Depends
+import json
+
+# Inisialisasi Firebase
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+FIREBASE_CREDENTIAL_PATH = os.path.join(
+    BASE_DIR,
+    "firebase-service-account.json"
+)
+
+FIREBASE_SERVICE_ACCOUNT = os.getenv(
+    "FIREBASE_SERVICE_ACCOUNT"
+)
+
+if not firebase_admin._apps:
+    if FIREBASE_SERVICE_ACCOUNT:
+        cred = credentials.Certificate(
+            json.loads(FIREBASE_SERVICE_ACCOUNT)
+        )
+    else:
+        cred = credentials.Certificate(
+            FIREBASE_CREDENTIAL_PATH
+        )
+
+    firebase_admin.initialize_app(cred)
 
 app = FastAPI(
     title="LANDWISE API",
     description="Land Information and Spatial Web System",
     version="1.0.0"
 )
+
+from fastapi import Header, HTTPException
+
+def verify_firebase_token(authorization: str = Header(None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Token autentikasi tidak ditemukan."
+        )
+
+    token = authorization.split(" ", 1)[1]
+
+    try:
+        decoded_token = auth.verify_id_token(token)
+        return decoded_token
+
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Token Firebase tidak valid atau sudah kedaluwarsa."
+        )
 
 app.add_middleware(
     CORSMiddleware,
@@ -460,43 +509,124 @@ def get_tax_data(
 
 
 @app.get("/map/persil")
-def get_map_persil(q: str = ""):
-    try:
-        query = text("""
-            SELECT
-                ST_AsGeoJSON(p.geom)::json AS geometry,
-                to_jsonb(p) - 'geom' AS properties
-            FROM pertanahan.persil_tanah p
-            WHERE
-                p.geom IS NOT NULL
-                AND (
-                    :q = ''
-                    OR p."NOP"::text ILIKE '%' || :q || '%'
-                    OR p."Letak_Obje"::text ILIKE '%' || :q || '%'
-                )
-            ORDER BY p.fid
+def get_map_persil(
+    current_user: dict = Depends(verify_firebase_token)
+):
+    firebase_uid = current_user.get("uid")
+    sign_in_provider = current_user.get("firebase", {}).get(
+        "sign_in_provider"
+    )
+
+    # Identifikasi peran pengguna
+    if sign_in_provider == "anonymous":
+        role = "GUEST"
+    else:
+        account_query = text("""
+            SELECT p.kode_peran
+            FROM pengguna.akun a
+            JOIN pengguna.peran p
+                ON a.id_peran = p.id_peran
+            WHERE a.firebase_uid = :firebase_uid
+              AND UPPER(a.status_akun) = 'AKTIF'
+            LIMIT 1
         """)
 
         with engine.connect() as conn:
-            result = conn.execute(query, {"q": q})
-            rows = result.mappings().all()
+            account = conn.execute(
+                account_query,
+                {"firebase_uid": firebase_uid}
+            ).mappings().first()
 
-        features = []
+        if not account:
+            raise HTTPException(
+                status_code=403,
+                detail="Akun tidak terdaftar atau tidak aktif."
+            )
 
-        for row in rows:
-            features.append({
-                "type": "Feature",
-                "geometry": row["geometry"],
-                "properties": row["properties"]
-            })
+        role = account["kode_peran"]
 
-        return {
-            "type": "FeatureCollection",
-            "features": features
-        }
+    # Batasi akses peta
+    if role not in ["GUEST", "MASYARAKAT"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Peran ini belum memiliki akses peta."
+        )
+
+    # Query khusus Guest
+    if role == "GUEST":
+        query = text("""
+            SELECT jsonb_build_object(
+                'type', 'FeatureCollection',
+                'features', COALESCE(
+                    jsonb_agg(
+                        jsonb_build_object(
+                            'type', 'Feature',
+                            'geometry', ST_AsGeoJSON(geom)::jsonb,
+                            'properties', jsonb_build_object(
+                                'fid', fid,
+                                'letak_objek', "Letak_Obje",
+                                'luas_tanah', "Luas_Tanah",
+                                'penggunaan_tanah', "Peng_Tanah",
+                                'penggunaan_bangunan', "Peng_Bangu"
+                            )
+                        )
+                    ),
+                    '[]'::jsonb
+                )
+            ) AS geojson
+            FROM pertanahan.persil_tanah
+            WHERE geom IS NOT NULL;
+        """)
+
+    # Query lengkap untuk User/Masyarakat
+    else:
+        query = text("""
+            SELECT jsonb_build_object(
+                'type', 'FeatureCollection',
+                'features', COALESCE(
+                    jsonb_agg(
+                        jsonb_build_object(
+                            'type', 'Feature',
+                            'geometry', ST_AsGeoJSON(geom)::jsonb,
+                            'properties', jsonb_build_object(
+                                'fid', fid,
+                                'nop', "NOP",
+                                'letak_objek', "Letak_Obje",
+                                'nama_subjek', "Nama_Subje",
+                                'status_subjek', "Status_Sub",
+                                'pekerjaan', "Pekerjaan",
+                                'alamat_subjek', "Alamat_Sub",
+                                'luas_tanah', "Luas_Tanah",
+                                'luas_bangunan', "Luas_Bangu",
+                                'penggunaan_tanah', "Peng_Tanah",
+                                'penggunaan_bangunan', "Peng_Bangu",
+                                'jumlah_objek', "Jumlah_Obj",
+                                'kode_zona', "Kode_Zona",
+                                'njop_bumi', "NJOP_Bumi",
+                                'njop_bangunan', "NJOP_Bangu",
+                                'njop_total', "NJOP_Total",
+                                'pbb_terutang', "PBB_Teruta",
+                                'nilai_znt', "Nilai_ZNT",
+                                'status', "Status",
+                                'status_hak', "Status_Hak"
+                            )
+                        )
+                    ),
+                    '[]'::jsonb
+                )
+            ) AS geojson
+            FROM pertanahan.persil_tanah
+            WHERE geom IS NOT NULL;
+        """)
+
+    try:
+        with engine.connect() as conn:
+            result = conn.execute(query).mappings().first()
+
+        return result["geojson"]
 
     except Exception as e:
-        return {
-            "status": "error",
-            "message": str(e)
-        }
+        raise HTTPException(
+            status_code=500,
+            detail="Gagal mengambil data persil."
+        )

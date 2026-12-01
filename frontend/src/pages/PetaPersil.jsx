@@ -1417,12 +1417,56 @@ async function downloadParcelPDF(
 }
 
 
+function isPointInRing(point, ring) {
+  const [x, y] = point
+  let inside = false
+
+  for (
+    let i = 0, j = ring.length - 1;
+    i < ring.length;
+    j = i++
+  ) {
+    const [xi, yi] = ring[i]
+    const [xj, yj] = ring[j]
+
+    const intersects =
+      (yi > y) !== (yj > y) &&
+      x < ((xj - xi) * (y - yi)) / (yj - yi) + xi
+
+    if (intersects) inside = !inside
+  }
+
+  return inside
+}
+
+function isPointInGeometry(point, geometry) {
+  if (!geometry) return false
+
+  const polygons =
+    geometry.type === 'Polygon'
+      ? [geometry.coordinates]
+      : geometry.type === 'MultiPolygon'
+        ? geometry.coordinates
+        : []
+
+  return polygons.some(polygon => {
+    const [outerRing, ...holes] = polygon
+
+    return (
+      isPointInRing(point, outerRing) &&
+      !holes.some(hole => isPointInRing(point, hole))
+    )
+  })
+}
+
+
 /* =================================
    POPUP INFORMASI PERSIL
 ================================= */
 
 
 function PersilPopup({
+  persilGeoJSON,
   onSelectParcel,
   onAnalyzeParcel,
   searchResultFeature,
@@ -1490,162 +1534,67 @@ function PersilPopup({
     onAnalyzeParcel(null)
   }
 
-  useMapEvents({
-    async click(e) {
-      if (!isVisible) return
+  
+useMapEvents({
+  click(e) {
+    if (!isVisible || !persilGeoJSON?.features) return
 
-      if (
-        map.pm?.globalDrawModeEnabled?.() ||
-        map.pm?.globalEditModeEnabled?.() ||
-        map.pm?.globalRemovalModeEnabled?.()
-      ) {
-        return
-      }
+    if (
+      map.pm?.globalDrawModeEnabled?.() ||
+      map.pm?.globalEditModeEnabled?.() ||
+      map.pm?.globalRemovalModeEnabled?.()
+    ) {
+      return
+    }
 
-      const currentRequest = ++requestId.current
+    const currentRequest = ++requestId.current
 
+    const clickedPoint = [
+      e.latlng.lng,
+      e.latlng.lat
+    ]
+
+    // Cari bidang yang berisi titik klik
+    const parcelFeature = [...persilGeoJSON.features]
+      .reverse()
+      .find(feature =>
+        isPointInGeometry(
+          clickedPoint,
+          feature.geometry
+        )
+      )
+
+      console.log('Titik diklik:', clickedPoint)
+console.log('Jumlah fitur:', persilGeoJSON.features.length)
+console.log('Persil ditemukan:', parcelFeature)
+
+    // Jika tidak ada bidang yang diklik
+    if (!parcelFeature) {
       setPopupPosition(null)
       setProperties(null)
       setHighlight(null)
       onSelectParcel(null)
       onAnalyzeParcel(null)
-
-      const size = map.getSize()
-      const bounds = map.getBounds()
-
-      const sw = L.CRS.EPSG3857.project(bounds.getSouthWest())
-      const ne = L.CRS.EPSG3857.project(bounds.getNorthEast())
-
-      const bbox = [sw.x, sw.y, ne.x, ne.y].join(',')
-      const pixel = map.latLngToContainerPoint(e.latlng)
-
-      const params = new URLSearchParams({
-        SERVICE: 'WMS',
-        VERSION: '1.1.1',
-        REQUEST: 'GetFeatureInfo',
-        SRS: 'EPSG:3857',
-        BBOX: bbox,
-        WIDTH: String(size.x),
-        HEIGHT: String(size.y),
-        LAYERS: PERSIL_LAYER,
-        QUERY_LAYERS: PERSIL_LAYER,
-        INFO_FORMAT: 'application/json',
-        FEATURE_COUNT: '1',
-        X: String(Math.round(pixel.x)),
-        Y: String(Math.round(pixel.y))
-      })
-
-      try {
-        const response = await fetch(
-          `${GEOSERVER_URL}?${params.toString()}`
-        )
-
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`)
-        }
-
-        const result = await response.json()
-
-        if (
-          currentRequest !== requestId.current ||
-          !isVisible
-        ) {
-          return
-        }
-
-        if (
-          !Array.isArray(result.features) ||
-          result.features.length === 0
-        ) {
-          return
-        }
-
-        const parcelFeature = result.features[0]
-        const parcelProperties = parcelFeature.properties || {}
-
-        if (Object.keys(parcelProperties).length === 0) {
-          return
-        }
-
-        setProperties(parcelProperties)
-        setPopupPosition(e.latlng)
-        onSelectParcel(parcelProperties)
-
-        // Sorot bidang yang diklik (geometri harus berupa lat-lon)
-        const clickedRings = getPolygonRings(parcelFeature.geometry)
-
-        if (clickedRings.length && isLngLat(clickedRings[0][0])) {
-          setHighlight(parcelFeature.geometry)
-        } else {
-          fetchParcelGeometry(parcelProperties)
-            .then(geometry => {
-              if (currentRequest === requestId.current && geometry) {
-                setHighlight(geometry)
-              }
-            })
-            .catch(error => {
-              console.error('Sorot persil:', error)
-            })
-        }
-
-        let geometryFeature = parcelFeature
-
-        // Ambil geometri melalui WFS jika GetFeatureInfo
-        // tidak mengembalikan geometri persil.
-        if (!geometryFeature.geometry) {
-          const nopKey = Object.keys(parcelProperties).find(
-            key => key.toLowerCase() === 'nop'
-          )
-
-          const nop = nopKey
-            ? String(parcelProperties[nopKey]).replace(/'/g, "''")
-            : null
-
-          if (nop) {
-            const wfsParams = new URLSearchParams({
-              service: 'WFS',
-              version: '1.1.0',
-              request: 'GetFeature',
-              typeName: PERSIL_LAYER,
-              outputFormat: 'application/json',
-              srsName: 'EPSG:4326',
-              maxFeatures: '1',
-              CQL_FILTER: `nop='${nop}'`
-            })
-
-            const wfsResponse = await fetch(
-              `/geoserver/wfs?${wfsParams.toString()}`
-            )
-
-            if (wfsResponse.ok) {
-              const wfsResult = await wfsResponse.json()
-              geometryFeature =
-                wfsResult.features?.[0] || geometryFeature
-            }
-          }
-        }
-
-        if (currentRequest !== requestId.current) return
-
-        onAnalyzeParcel(
-          analyzeParcelGeometry(geometryFeature)
-        )
-      } catch (error) {
-        if (currentRequest !== requestId.current) return
-
-        console.error('GetFeatureInfo Persil:', error)
-        onAnalyzeParcel(null)
-      }
+      return
     }
-  })
 
-  const excludedFields = [
-    'geom',
-    'geometry',
-    'the_geom',
-    'shape',
-    'nop'
-  ]
+    const parcelProperties = parcelFeature.properties || {}
+
+    if (Object.keys(parcelProperties).length === 0) return
+
+    // Tampilkan informasi persil
+    setProperties(parcelProperties)
+    setPopupPosition(e.latlng)
+    setHighlight(parcelFeature.geometry)
+
+    onSelectParcel(parcelProperties)
+
+    // Analisis geometri langsung dari GeoJSON
+    onAnalyzeParcel(
+      analyzeParcelGeometry(parcelFeature)
+    )
+  }
+})
 
   const nopKeys = [
     'nop',
@@ -1664,6 +1613,14 @@ function PersilPopup({
     properties[key] !== undefined &&
     String(properties[key]).trim() !== ''
   )
+
+  const excludedFields = [
+  'geom',
+  'geometry',
+  'the_geom',
+  'shape',
+  'nop'
+]
 
   const visibleProperties = Object.entries(
     properties || {}
@@ -2652,6 +2609,46 @@ function PetaPersil() {
   const [selectedParcel, setSelectedParcel] = useState(null)
 const [selectedParcelAnalysis, setSelectedParcelAnalysis] = useState(null)
   const [uploadedLayers, setUploadedLayers] = useState([])
+  const [persilGeoJSON, setPersilGeoJSON] = useState(null)
+const [persilLoading, setPersilLoading] = useState(true)
+const [persilError, setPersilError] = useState('')
+useEffect(() => {
+  const fetchPersil = async () => {
+    try {
+      setPersilLoading(true)
+      setPersilError('')
+
+      const token = localStorage.getItem('landwise_token')
+
+const response = await fetch(
+  'http://127.0.0.1:8000/map/persil',
+  {
+    headers: token
+      ? {
+          Authorization: `Bearer ${token}`
+        }
+      : {}
+  }
+)
+
+      if (!response.ok) {
+        throw new Error('Gagal mengambil data persil dari API')
+      }
+
+      const data = await response.json()
+
+      setPersilGeoJSON(data)
+    } catch (error) {
+      console.error('Gagal mengambil GeoJSON persil:', error)
+      setPersilError(error.message)
+    } finally {
+      setPersilLoading(false)
+    }
+  }
+
+  fetchPersil()
+}, [])
+
   const { isGuest } = useAuth()
   const [resetKey, setResetKey] = useState(0)
   const [pdfLoading, setPdfLoading] = useState(false)
@@ -2839,24 +2836,43 @@ const [selectedParcelAnalysis, setSelectedParcelAnalysis] = useState(null)
             maxZoom={MAX_ZOOM}
           />
 
-          {activeLayers.map((layer, index) => (
-            layer.wmsLayerName ? (
-              <WMSTileLayer
-                key={`wms-${layer.id}`}
-                url={GEOSERVER_URL}
-                layers={layer.wmsLayerName}
-                format="image/png"
-                transparent
-                version="1.1.1"
-                opacity={layer.opacity / 100}
-                zIndex={400 + activeLayers.length - index}
-                maxZoom={MAX_ZOOM}
-                updateWhenZooming={false}
-                updateWhenIdle
-                keepBuffer={3}
-              />
-            ) : null
-          ))}
+          
+{activeLayers.map((layer, index) => {
+  // Layer Persil Tanah menggunakan GeoJSON dari FastAPI
+  if (layer.id === 'persil') {
+    return persilGeoJSON ? (
+      <GeoJSON
+        key={`geojson-persil-${resetKey}`}
+        data={persilGeoJSON}
+        style={() => ({
+          color: layer.color,
+          weight: 1,
+          fillColor: layer.color,
+          fillOpacity: (layer.opacity / 100) * 0.35
+        })}
+      />
+    ) : null
+  }
+
+  // Layer lainnya sementara tetap menggunakan GeoServer
+  return layer.wmsLayerName ? (
+    <WMSTileLayer
+      key={`wms-${layer.id}`}
+      url={GEOSERVER_URL}
+      layers={layer.wmsLayerName}
+      format="image/png"
+      transparent
+      version="1.1.1"
+      opacity={layer.opacity / 100}
+      zIndex={400 + activeLayers.length - index}
+      maxZoom={MAX_ZOOM}
+      updateWhenZooming={false}
+      updateWhenIdle
+      keepBuffer={3}
+    />
+  ) : null
+})}
+
 
           {uploadedLayers.map(layer => (
             <GeoJSON
@@ -2889,6 +2905,7 @@ const [selectedParcelAnalysis, setSelectedParcelAnalysis] = useState(null)
 
           <PersilPopup
   key={`persil-${resetKey}`}
+  persilGeoJSON={persilGeoJSON}
   onSelectParcel={setSelectedParcel}
   onAnalyzeParcel={setSelectedParcelAnalysis}
   searchResultFeature={searchResultFeature}
