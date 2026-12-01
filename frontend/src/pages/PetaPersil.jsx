@@ -2,6 +2,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
+import { auth } from '../firebase'
 import L from 'leaflet'
 
 import {
@@ -39,9 +40,9 @@ const PERSIL_LAYER = 'landwise:v_persil_publik'
 
 /*
   Atribut persil yang boleh dilihat Guest.
-  Data lain (NOP, nilai pajak, status hak, kode zona, dsb.)
-  hanya tampil untuk akun yang sudah login.
-  Nama field tidak membedakan huruf besar/kecil.
+  Status_Hak dibuka karena dipakai untuk klasifikasi warna peta
+  dan informasi umum pada popup. NOP, identitas pemilik, alamat,
+  serta informasi pajak tetap hanya tersedia untuk akun berwenang.
 */
 const GUEST_PARCEL_FIELDS = [
   'letak_objek',
@@ -50,11 +51,47 @@ const GUEST_PARCEL_FIELDS = [
   'penggunaan_tanah',
   'peng_tanah',
   'penggunaan_bangunan',
-  'peng_bangu'
+  'peng_bangu',
+  'status_hak'
 ]
 
 const isGuestVisibleField = key =>
   GUEST_PARCEL_FIELDS.includes(String(key).toLowerCase())
+
+// Warna klasifikasi status hak persil.
+const STATUS_HAK_COLORS = {
+  'HAK MILIK': '#198754',
+  'HAK PAKAI': '#E5A323',
+  'HAK PENGELOLAAN': '#3478C8',
+  'BELUM TERIDENTIFIKASI': '#999999'
+}
+
+const normalizeStatusHak = value =>
+  String(value ?? '').trim().toUpperCase()
+
+const getStatusHakColor = value =>
+  STATUS_HAK_COLORS[normalizeStatusHak(value)] ||
+  STATUS_HAK_COLORS['BELUM TERIDENTIFIKASI']
+
+const STATUS_HAK_LEGEND = [
+  { label: 'Hak Milik', color: STATUS_HAK_COLORS['HAK MILIK'] },
+  { label: 'Hak Pakai', color: STATUS_HAK_COLORS['HAK PAKAI'] },
+  { label: 'Hak Pengelolaan', color: STATUS_HAK_COLORS['HAK PENGELOLAAN'] },
+  { label: 'Belum Teridentifikasi / Lainnya', color: STATUS_HAK_COLORS['BELUM TERIDENTIFIKASI'] }
+]
+
+const getParcelPropertyLabel = key => {
+  const labels = {
+    status_hak: 'Status Hak',
+    luas_tanah: 'Luas Tanah',
+    letak_objek: 'Letak Objek',
+    penggunaan_tanah: 'Penggunaan Tanah',
+    penggunaan_bangunan: 'Penggunaan Bangunan'
+  }
+
+  return labels[String(key).toLowerCase()] ||
+    String(key).replaceAll('_', ' ')
+}
 
 const INITIAL_CENTER = [-7.618974, 110.189347]
 const INITIAL_ZOOM = 15
@@ -1675,7 +1712,7 @@ console.log('Persil ditemukan:', parcelFeature)
           {visibleProperties.length > 0 ? (
             visibleProperties.map(([key, value]) => (
               <div className="parcel-popup-row" key={key}>
-                <span>{key.replaceAll('_', ' ')}</span>
+                <span>{getParcelPropertyLabel(key)}</span>
                 <strong>{String(value)}</strong>
               </div>
             ))
@@ -2612,44 +2649,65 @@ const [selectedParcelAnalysis, setSelectedParcelAnalysis] = useState(null)
   const [persilGeoJSON, setPersilGeoJSON] = useState(null)
 const [persilLoading, setPersilLoading] = useState(true)
 const [persilError, setPersilError] = useState('')
+const { isGuest, loading: authLoading, user } = useAuth()
+
 useEffect(() => {
+  if (authLoading) return
+
+  let cancelled = false
+
   const fetchPersil = async () => {
     try {
       setPersilLoading(true)
       setPersilError('')
 
-      const token = localStorage.getItem('landwise_token')
+      // Gunakan token Firebase terbaru, termasuk token Guest (anonymous).
+      const firebaseUser = auth.currentUser
+      const token = firebaseUser
+        ? await firebaseUser.getIdToken()
+        : localStorage.getItem('landwise_token')
 
-const response = await fetch(
-  'http://127.0.0.1:8000/map/persil',
-  {
-    headers: token
-      ? {
-          Authorization: `Bearer ${token}`
+      if (!token) {
+        throw new Error('Token autentikasi belum tersedia. Silakan masuk kembali.')
+      }
+
+      const response = await fetch(
+        'https://landwise-api.vercel.app/map/persil',
+        {
+          headers: {
+            Authorization: `Bearer ${token}`
+          }
         }
-      : {}
-  }
-)
+      )
 
       if (!response.ok) {
-        throw new Error('Gagal mengambil data persil dari API')
+        const message = response.status === 401
+          ? 'Sesi autentikasi tidak valid atau kedaluwarsa. Silakan masuk kembali.'
+          : `Gagal mengambil data persil (HTTP ${response.status}).`
+        throw new Error(message)
       }
 
       const data = await response.json()
+      if (data?.type !== 'FeatureCollection' || !Array.isArray(data.features)) {
+        throw new Error('Format data persil dari API tidak valid.')
+      }
 
-      setPersilGeoJSON(data)
+      if (!cancelled) setPersilGeoJSON(data)
     } catch (error) {
       console.error('Gagal mengambil GeoJSON persil:', error)
-      setPersilError(error.message)
+      if (!cancelled) setPersilError(error.message || 'Gagal memuat data persil.')
     } finally {
-      setPersilLoading(false)
+      if (!cancelled) setPersilLoading(false)
     }
   }
 
   fetchPersil()
-}, [])
 
-  const { isGuest } = useAuth()
+  return () => {
+    cancelled = true
+  }
+}, [authLoading, user?.uid])
+
   const [resetKey, setResetKey] = useState(0)
   const [pdfLoading, setPdfLoading] = useState(false)
 
@@ -2844,12 +2902,21 @@ const response = await fetch(
       <GeoJSON
         key={`geojson-persil-${resetKey}`}
         data={persilGeoJSON}
-        style={() => ({
-          color: layer.color,
-          weight: 1,
-          fillColor: layer.color,
-          fillOpacity: (layer.opacity / 100) * 0.35
-        })}
+        style={feature => {
+          const statusHak =
+            feature?.properties?.status_hak ??
+            feature?.properties?.Status_Hak ??
+            feature?.properties?.STATUS_HAK
+
+          const fillColor = getStatusHakColor(statusHak)
+
+          return {
+            color: fillColor,
+            weight: 1,
+            fillColor,
+            fillOpacity: (layer.opacity / 100) * 0.42
+          }
+        }}
       />
     ) : null
   }
@@ -3112,7 +3179,7 @@ const response = await fetch(
 
         {showLegend && (
           <div className="parcel-legend">
-            <strong>Legenda Penggunaan Tanah</strong>
+            <strong>Legenda Peta Persil</strong>
 
             {activeLayers.map(layer => (
               <div
@@ -3123,7 +3190,22 @@ const response = await fetch(
                   {layer.name}
                 </span>
 
-                {layer.wmsLayerName ? (
+                {layer.id === 'persil' ? (
+                  <div className="parcel-legend-status-list">
+                    {STATUS_HAK_LEGEND.map(item => (
+                      <div className="parcel-legend-item" key={item.label}>
+                        <span
+                          className="legend-symbol legend-polygon"
+                          style={{
+                            backgroundColor: item.color,
+                            opacity: layer.opacity / 100
+                          }}
+                        />
+                        <span>{item.label}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : layer.wmsLayerName ? (
                   <img
                     className="parcel-geoserver-legend"
                     src={getLegendUrl(layer.wmsLayerName)}
