@@ -8,43 +8,64 @@ const API_URL = import.meta.env.VITE_API_URL || 'https://landwise-api.vercel.app
 function Dashboard() {
   const { user, isGuest } = useAuth()
   const displayName = user?.displayName || 'Pengguna'
-  const [statistics, setStatistics] = useState(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+  const CACHE_KEY = 'landwise_dashboard_statistics'
+
+const [statistics, setStatistics] = useState(() => {
+  try {
+    const cached = localStorage.getItem(CACHE_KEY)
+    return cached ? JSON.parse(cached) : null
+  } catch {
+    return null
+  }
+})
+
+const [loading, setLoading] = useState(() => {
+  return !localStorage.getItem(CACHE_KEY)
+})
+
+const [error, setError] = useState('')
 
   useEffect(() => {
-    const fetchStatistics = async () => {
-      try {
-        setLoading(true)
-        setError('')
+  const fetchStatistics = async () => {
+    try {
+      setError('')
 
-        const response = await fetch(
-          `${API_URL}/dashboard/statistics`
-        )
+      const response = await fetch(
+        `${API_URL}/dashboard/statistics`
+      )
 
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`)
-        }
-
-        const result = await response.json()
-
-        if (result.status !== 'success') {
-          throw new Error(
-            result.message || 'Gagal mengambil data dashboard'
-          )
-        }
-
-        setStatistics(result.data)
-      } catch (err) {
-        console.error('Dashboard statistics:', err)
-        setError('Data dashboard gagal dimuat.')
-      } finally {
-        setLoading(false)
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`)
       }
-    }
 
-    fetchStatistics()
-  }, [])
+      const result = await response.json()
+
+      if (result.status !== 'success') {
+        throw new Error(
+          result.message || 'Gagal mengambil data dashboard'
+        )
+      }
+
+      setStatistics(result.data)
+
+      localStorage.setItem(
+        CACHE_KEY,
+        JSON.stringify(result.data)
+      )
+
+    } catch (err) {
+      console.error('Dashboard statistics:', err)
+
+      if (!statistics) {
+        setError('Data dashboard gagal dimuat.')
+      }
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  fetchStatistics()
+}, [])
 
   const formatNumber = value => {
     return new Intl.NumberFormat('id-ID', {
