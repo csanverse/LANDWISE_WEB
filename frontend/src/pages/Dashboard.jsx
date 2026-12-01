@@ -3,7 +3,7 @@ import './Dashboard.css'
 import LandIllustration from './LandIllustration'
 import { useAuth } from '../context/AuthContext'
 
-const API_URL = 'http://127.0.0.1:8000'
+const API_URL = import.meta.env.VITE_API_URL || 'https://landwise-api.vercel.app';
 
 function Dashboard() {
   const { user, isGuest } = useAuth()

@@ -11,7 +11,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import './DataQualityPanel.css'
 
-const API_URL = 'http://127.0.0.1:8000'
+const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
 
 const number = value =>
   new Intl.NumberFormat('id-ID', { maximumFractionDigits: 0 }).format(
