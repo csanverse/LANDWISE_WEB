@@ -718,6 +718,27 @@ function MapCoordinateTracker({ onCoordinateChange }) {
 // MAP BASEMAP
 // ==========================================
 
+function MapPaneSetup() {
+  const map = useMap()
+
+  useEffect(() => {
+    const panes = [
+      ['parcelPane', 620],
+      ['landusePane', 630],
+      ['roadPane', 640],
+      ['facilityPane', 650],
+      ['analysisResultPane', 660]
+    ]
+
+    panes.forEach(([name, zIndex]) => {
+      if (!map.getPane(name)) map.createPane(name)
+      map.getPane(name).style.zIndex = String(zIndex)
+    })
+  }, [map])
+
+  return null
+}
+
 function MapBasemap({ basemap }) {
   if (basemap === 'satellite') {
     return (
@@ -815,6 +836,8 @@ function RoadNetworkLayer({ roads, opacity = 1 }) {
     <GeoJSON
       key="landwise-road-network"
       data={validRoads}
+      pane="roadPane"
+      interactive={false}
       style={roadStyle}
     />
   )
@@ -822,7 +845,7 @@ function RoadNetworkLayer({ roads, opacity = 1 }) {
 
 
 // ==========================================
-// LAND USE MAP LAYER
+// LAND USE MAP LAYER (VISUAL ONLY; PARCEL LAYER REMAINS CLICKABLE)
 // ==========================================
 
 
@@ -851,6 +874,8 @@ function LanduseMapLayer({ landuse, opacity = 0.45 }) {
     <GeoJSON
       key="landwise-landuse-layer"
       data={validLanduse}
+      pane="landusePane"
+      interactive={false}
       style={landuseStyle}
     />
   )
@@ -906,6 +931,7 @@ function AccessibilityConnector({ result }) {
       <GeoJSON
         key={geometryKey('accessibility-connector', result.connector)}
         data={result.connector}
+        pane="analysisResultPane"
         style={{
           color: '#3f39e6',
           weight: 3,
@@ -917,6 +943,7 @@ function AccessibilityConnector({ result }) {
       <GeoJSON
         key={geometryKey('accessibility-nearest-point', result.nearestPoint)}
         data={result.nearestPoint}
+        pane="analysisResultPane"
         pointToLayer={(feature, latlng) =>
           L.circleMarker(latlng, {
             radius: 6,
@@ -955,6 +982,7 @@ function FacilityMapLayer({ toponimi, result, opacity = 1 }) {
       <GeoJSON
         key="landwise-toponym-points"
         data={facilityCollection}
+        pane="facilityPane"
         pointToLayer={(feature, latlng) => {
           const color = getToponymColor(feature.properties)
 
@@ -1006,6 +1034,7 @@ function FacilityMapLayer({ toponimi, result, opacity = 1 }) {
               result.nearestFacility.connector
             )}
             data={result.nearestFacility.connector}
+            pane="analysisResultPane"
             style={{
               color: '#7c3aed',
               weight: 3,
@@ -1020,6 +1049,7 @@ function FacilityMapLayer({ toponimi, result, opacity = 1 }) {
               result.nearestFacility.point
             )}
             data={result.nearestFacility.point}
+            pane="analysisResultPane"
             pointToLayer={(feature, latlng) =>
               L.circleMarker(latlng, {
                 radius: 9,
@@ -1787,6 +1817,7 @@ const changeLayerOpacity = (layer, value) => {
     }}
   >
 
+    <MapPaneSetup />
     <MapResetController />
 
     <MapBasemap basemap={basemap} />
@@ -1795,11 +1826,25 @@ const changeLayerOpacity = (layer, value) => {
       onCoordinateChange={setMapCoordinate}
     />
 
+    {/* LAND USE */}
+
+    {activeAnalysis === 'penggunaan' &&
+      layerVisibility.landuse &&
+      landuse && (
+        <LanduseMapLayer
+          landuse={landuse}
+          opacity={layerOpacity.landuse}
+        />
+      )}
+
+
     {/* PERSIL DARI FASTAPI */}
     {layerVisibility.persil && parcels && (
       <GeoJSON
         key={`landwise-parcels-${parcels.features.length}`}
         data={parcels}
+        pane="parcelPane"
+        interactive={true}
         style={feature => {
           const status = String(feature.properties?.status_hak ?? feature.properties?.Status_Hak ?? '').trim().toLowerCase()
           const colors = {
@@ -1821,17 +1866,6 @@ const changeLayerOpacity = (layer, value) => {
         }}
       />
     )}
-
-    {/* LAND USE */}
-
-    {activeAnalysis === 'penggunaan' &&
-      layerVisibility.landuse &&
-      landuse && (
-        <LanduseMapLayer
-          landuse={landuse}
-          opacity={layerOpacity.landuse}
-        />
-      )}
 
     {/* ROAD NETWORK */}
 
@@ -1864,6 +1898,8 @@ const changeLayerOpacity = (layer, value) => {
             JSON.stringify(selectedFeature.geometry)
           }
           data={selectedFeature}
+          pane="analysisResultPane"
+          interactive={false}
           style={{
             color: '#16834a',
             weight: 3,
