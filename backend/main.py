@@ -457,3 +457,46 @@ def get_tax_data(
             "status": "error",
             "message": str(error)
         }
+
+
+@app.get("/map/persil")
+def get_map_persil(q: str = ""):
+    try:
+        query = text("""
+            SELECT
+                ST_AsGeoJSON(p.geom)::json AS geometry,
+                to_jsonb(p) - 'geom' AS properties
+            FROM pertanahan.persil_tanah p
+            WHERE
+                p.geom IS NOT NULL
+                AND (
+                    :q = ''
+                    OR p."NOP"::text ILIKE '%' || :q || '%'
+                    OR p."Letak_Obje"::text ILIKE '%' || :q || '%'
+                )
+            ORDER BY p.fid
+        """)
+
+        with engine.connect() as conn:
+            result = conn.execute(query, {"q": q})
+            rows = result.mappings().all()
+
+        features = []
+
+        for row in rows:
+            features.append({
+                "type": "Feature",
+                "geometry": row["geometry"],
+                "properties": row["properties"]
+            })
+
+        return {
+            "type": "FeatureCollection",
+            "features": features
+        }
+
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": str(e)
+        }
