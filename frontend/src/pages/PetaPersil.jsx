@@ -1,5 +1,4 @@
-
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useMemo } from 'react'
 import { Link } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { auth } from '../firebase'
@@ -8,7 +7,6 @@ import L from 'leaflet'
 import {
   MapContainer,
   TileLayer,
-  WMSTileLayer,
   ZoomControl,
   Circle,
   CircleMarker,
@@ -32,11 +30,26 @@ import './PetaPersil.css'
 
 
 /* =================================
-   KONFIGURASI GEOSERVER
+   KONFIGURASI LANDWISE API
 ================================= */
-
-const GEOSERVER_URL = '/geoserver/wms'
-const PERSIL_LAYER = 'landwise:v_persil_publik'
+const API_URL = (import.meta.env.VITE_API_URL || 'https://landwise-api.vercel.app').replace(/\/$/, '')
+const MAP_ENDPOINTS = {
+  jalan: `${API_URL}/map/jaringan-jalan`,
+  penggunaan: `${API_URL}/map/penggunaan-lahan`,
+  toponim: `${API_URL}/map/toponimi`
+}
+async function readGeoJSONResponse(response, label) {
+  if (!response.ok) throw new Error(`${label}: HTTP ${response.status}`)
+  if (!(response.headers.get('content-type') || '').includes('application/json')) {
+    throw new Error(`${label}: respons API bukan JSON.`)
+  }
+  const data = await response.json()
+  if (data?.type === 'Feature') return { type: 'FeatureCollection', features: [data] }
+  if (data?.type !== 'FeatureCollection' || !Array.isArray(data.features)) {
+    throw new Error(`${label}: format GeoJSON tidak valid.`)
+  }
+  return data
+}
 
 /*
   Atribut persil yang boleh dilihat Guest.
@@ -104,62 +117,10 @@ const MAX_ZOOM = 18
 ================================= */
 
 const initialLayers = [
-  {
-    id: 'persil',
-    name: 'Persil Tanah',
-    group: 'Pertanahan',
-    type: 'Polygon',
-    color: '#4c956c',
-    source: 'GeoServer / PostGIS',
-    year: 'Belum ditentukan',
-    crs: 'EPSG:32749',
-    wmsLayerName: 'landwise:v_persil_publik',
-    available: true,
-    visible: true,
-    opacity: 100
-  },
-  {
-    id: 'penggunaan',
-    name: 'Penggunaan Lahan',
-    group: 'Penggunaan Tanah',
-    type: 'Polygon',
-    color: '#e2a84b',
-    source: 'GeoServer / PostGIS',
-    year: 'Belum ditentukan',
-    crs: 'EPSG:32749',
-    wmsLayerName: 'landwise:penggunaan_lahan',
-    available: true,
-    visible: false,
-    opacity: 100
-  },
-  {
-    id: 'jalan',
-    name: 'Jaringan Jalan',
-    group: 'Aksesibilitas',
-    type: 'MultiLineString',
-    color: '#d65b4a',
-    source: 'SHP / PostGIS / GeoServer',
-    year: 'Belum ditentukan',
-    crs: 'EPSG:32749',
-    wmsLayerName: 'landwise:jaringan_jalan',
-    available: true,
-    visible: false,
-    opacity: 100
-  },
-  {
-    id: 'toponim',
-    name: 'Toponim',
-    group: 'Toponimi',
-    type: 'Point',
-    color: '#3e91b5',
-    source: 'GeoServer / PostGIS',
-    year: 'Belum ditentukan',
-    crs: 'EPSG:32749',
-    wmsLayerName: 'landwise:toponimi',
-    available: true,
-    visible: false,
-    opacity: 100
-  }
+  { id: 'persil', name: 'Persil Tanah', group: 'Pertanahan', type: 'Polygon', color: '#198754', source: 'FastAPI / PostGIS', year: 'Belum ditentukan', crs: 'EPSG:4326', available: true, visible: true, opacity: 100 },
+  { id: 'penggunaan', name: 'Penggunaan Lahan', group: 'Penggunaan Tanah', type: 'Polygon', color: '#e2a84b', source: 'LANDWISE API / PostGIS', year: 'Belum ditentukan', crs: 'EPSG:4326', available: true, visible: false, opacity: 75 },
+  { id: 'jalan', name: 'Jaringan Jalan', group: 'Aksesibilitas', type: 'MultiLineString', color: '#d65b4a', source: 'LANDWISE API / PostGIS', year: 'Belum ditentukan', crs: 'EPSG:4326', available: true, visible: false, opacity: 100 },
+  { id: 'toponim', name: 'Toponimi', group: 'Toponimi', type: 'Point', color: '#3e91b5', source: 'LANDWISE API / PostGIS', year: 'Belum ditentukan', crs: 'EPSG:4326', available: true, visible: false, opacity: 100 }
 ]
 
 const getLayerGroups = layers => [
@@ -170,19 +131,6 @@ const getLayerGroups = layers => [
 /* =================================
    UTILITAS
 ================================= */
-
-function getLegendUrl(layerName) {
-  const params = new URLSearchParams({
-    SERVICE: 'WMS',
-    VERSION: '1.1.1',
-    REQUEST: 'GetLegendGraphic',
-    FORMAT: 'image/png',
-    LAYER: layerName,
-    LEGEND_OPTIONS: 'fontName:Arial;fontSize:10'
-  })
-
-  return `${GEOSERVER_URL}?${params.toString()}`
-}
 
 function formatArea(area) {
   return area >= 10000
@@ -229,6 +177,398 @@ function analyzeParcelGeometry(feature) {
     console.error('Analisis geometri persil:', error)
     return null
   }
+}
+
+
+/* =================================
+   POPUP & KLASIFIKASI LAYER SPASIAL
+   (Penggunaan Lahan, Jaringan Jalan, Toponimi)
+================================= */
+
+const normalizeKey = key =>
+  String(key ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
+
+const isEmptyValue = value =>
+  value === null || value === undefined || String(value).trim() === ''
+
+// Mencari atribut berdasarkan nama kolom persis, lalu berdasarkan pola nama kolom
+// (berguna jika nama kolom shapefile terpotong, mis. "kegiatan_o").
+// Hanya atribut yang berisi nilai yang dikembalikan: [namaKolom, nilai].
+function findProperty(properties, candidates, patterns = []) {
+  const entries = Object.entries(properties || {}).filter(
+    ([, value]) => !isEmptyValue(value)
+  )
+
+  for (const candidate of candidates) {
+    const found = entries.find(([key]) => normalizeKey(key) === candidate)
+    if (found) return found
+  }
+
+  for (const pattern of patterns) {
+    const found = entries.find(([key]) => pattern.test(normalizeKey(key)))
+    if (found) return found
+  }
+
+  return null
+}
+
+/*
+  Daftar kemungkinan nama kolom di tabel PostGIS / shapefile.
+  Tulis huruf kecil tanpa spasi atau underscore.
+  Jika nama kolom di API kamu berbeda, tambahkan di sini.
+*/
+
+// Penggunaan lahan: kolom klasifikasi warna = kegiatan_o
+const KEGIATAN_KEYS = ['kegiatano', 'kegiatan', 'kegiatanobjek', 'kegiatanobj']
+const KEGIATAN_PATTERNS = [/^kegiatan/]
+
+// Cadangan jika kolom kegiatan tidak ada
+const KETERANGAN_KEYS = ['keterangan', 'ket', 'remark', 'remarks']
+const KETERANGAN_PATTERNS = [/^keteran/]
+
+const NAMA_JALAN_KEYS = [
+  'namajalan',
+  'namajln',
+  'namaruasjalan',
+  'namaruas',
+  'nmjalan',
+  'nama',
+  'namobj',
+  'name'
+]
+const NAMA_JALAN_PATTERNS = [/nama/, /^nm/, /name/]
+
+const FUNGSI_JALAN_KEYS = [
+  'fungsijalan',
+  'fungsijln',
+  'fungsijal',
+  'fungsi',
+  'fgsjln',
+  'klasifikasijalan'
+]
+const FUNGSI_JALAN_PATTERNS = [/fungsi/, /^fgs/, /^fung/]
+
+// Toponimi: kolom klasifikasi warna = jenis
+const TOPONIM_CLASS_KEYS = ['jenis', 'jenistoponim']
+const TOPONIM_CLASS_PATTERNS = [/^jenis/]
+
+/*
+  Popup Penggunaan Lahan menampilkan SEMUA atribut (kecuali id).
+  Jika ingin dibatasi, isi dengan daftar kolom, mis. ['keterangan'].
+  (huruf kecil, tanpa spasi/underscore). null = tampilkan semua.
+*/
+const PENGGUNAAN_POPUP_FIELDS = null
+
+// Toleransi klik (piksel) untuk titik & garis
+const CLICK_TOLERANCE_PX = 14
+
+// Kolom id tidak boleh ditampilkan pada popup.
+const isIdField = key => {
+  const k = String(key).toLowerCase().trim()
+
+  return (
+    ['id', 'fid', 'gid', 'ogc_fid', 'objectid', 'object_id', 'objid'].includes(k) ||
+    /^id[_\s]/.test(k) ||
+    /[_\s]id$/.test(k)
+  )
+}
+
+const GEOMETRY_FIELDS = ['geom', 'geometry', 'the_geom', 'shape']
+
+const LABEL_OVERRIDES = {
+  kegiatan_o: 'Kegiatan'
+}
+
+const formatSpatialLabel = key => {
+  const lower = String(key).toLowerCase()
+
+  if (LABEL_OVERRIDES[lower]) return LABEL_OVERRIDES[lower]
+
+  return lower
+    .replaceAll('_', ' ')
+    .replace(/\b\w/g, char => char.toUpperCase())
+}
+
+// Atribut klasifikasi yang dipakai untuk pewarnaan & legenda: [kolom, nilai]
+function getSpatialClassEntry(layerId, properties) {
+  if (layerId === 'penggunaan') {
+    return (
+      findProperty(properties, KEGIATAN_KEYS, KEGIATAN_PATTERNS) ||
+      findProperty(properties, KETERANGAN_KEYS, KETERANGAN_PATTERNS)
+    )
+  }
+
+  if (layerId === 'jalan') {
+    return findProperty(properties, FUNGSI_JALAN_KEYS, FUNGSI_JALAN_PATTERNS)
+  }
+
+  if (layerId === 'toponim') {
+    return findProperty(properties, TOPONIM_CLASS_KEYS, TOPONIM_CLASS_PATTERNS)
+  }
+
+  return null
+}
+
+// Nilai klasifikasi yang dipakai untuk pewarnaan & legenda.
+function getSpatialClassValue(layerId, properties) {
+  const entry = getSpatialClassEntry(layerId, properties)
+  const value = entry ? String(entry[1]).trim() : ''
+
+  // Nilai kosong atau hanya tanda strip ("-") dianggap tidak terklasifikasi,
+  // sehingga tidak muncul di legenda.
+  return /^[-–—_.\s]*$/.test(value) ? '' : value
+}
+
+// Warna untuk data yang tidak memiliki klasifikasi (kosong atau "-")
+const UNCLASSIFIED_COLOR = '#9e9e9e'
+
+function getFeatureColor(layer, feature, classColorMaps) {
+  const colorMap = classColorMaps?.[layer.id]
+
+  let hasClasses = false
+  for (const key in colorMap) {
+    hasClasses = true
+    break
+  }
+
+  // Layer tanpa klasifikasi memakai warna layer
+  if (!hasClasses) return layer.color
+
+  const value = getSpatialClassValue(layer.id, feature?.properties)
+
+  return value ? (colorMap[value] || layer.color) : UNCLASSIFIED_COLOR
+}
+
+// Membantu debugging jika nama kolom tidak cocok.
+const warnedMissingFields = new Set()
+
+function warnMissingFields(layerId, properties) {
+  if (warnedMissingFields.has(layerId)) return
+
+  warnedMissingFields.add(layerId)
+
+  console.warn(
+    `[${layerId}] Ada kolom yang tidak ditemukan. Kolom yang tersedia:`,
+    Object.keys(properties || {})
+  )
+}
+
+/*
+  Baris yang ditampilkan pada popup:
+  - Penggunaan Lahan : semua atribut kecuali id
+  - Jaringan Jalan   : Nama Jalan + Fungsi Jalan
+  - Toponimi         : semua atribut kecuali id
+  Format baris: [label, nilai, apakahKelasWarna]
+*/
+function getSpatialPopupRows(layerId, properties) {
+  if (layerId === 'jalan') {
+    const nama = findProperty(properties, NAMA_JALAN_KEYS, NAMA_JALAN_PATTERNS)
+    const fungsi = findProperty(properties, FUNGSI_JALAN_KEYS, FUNGSI_JALAN_PATTERNS)
+
+    if (!nama || !fungsi) warnMissingFields(layerId, properties)
+
+    return [
+      ['Nama Jalan', nama ? nama[1] : '-', false],
+      ['Fungsi Jalan', fungsi ? fungsi[1] : '-', true]
+    ]
+  }
+
+  const classEntry = getSpatialClassEntry(layerId, properties)
+
+  return Object.entries(properties || {})
+    .filter(([key, value]) =>
+      !isEmptyValue(value) &&
+      !GEOMETRY_FIELDS.includes(key.toLowerCase()) &&
+      !isIdField(key) &&
+      (
+        layerId !== 'penggunaan' ||
+        !PENGGUNAAN_POPUP_FIELDS ||
+        PENGGUNAAN_POPUP_FIELDS.includes(normalizeKey(key))
+      )
+    )
+    .map(([key, value]) => [
+      formatSpatialLabel(key),
+      value,
+      Boolean(classEntry) && classEntry[0] === key
+    ])
+}
+
+/* ---------- HIT TEST KLIK PADA GEOMETRI ---------- */
+
+// Memecah Multi* dan GeometryCollection menjadi geometri sederhana.
+function flattenGeometry(geometry) {
+  if (!geometry) return []
+
+  switch (geometry.type) {
+    case 'GeometryCollection':
+      return (geometry.geometries || []).flatMap(flattenGeometry)
+
+    case 'MultiPoint':
+      return geometry.coordinates.map(coordinates => ({
+        type: 'Point',
+        coordinates
+      }))
+
+    case 'MultiLineString':
+      return geometry.coordinates.map(coordinates => ({
+        type: 'LineString',
+        coordinates
+      }))
+
+    case 'MultiPolygon':
+      return geometry.coordinates.map(coordinates => ({
+        type: 'Polygon',
+        coordinates
+      }))
+
+    default:
+      return [geometry]
+  }
+}
+
+// Apakah titik klik mengenai geometri (dengan toleransi untuk titik & garis).
+function isPointNearGeometry(point, geometry, toleranceKm) {
+  return flattenGeometry(geometry).some(part => {
+    try {
+      if (part.type === 'Point') {
+        return (
+          turf.distance(
+            point,
+            turf.point(part.coordinates.slice(0, 2)),
+            { units: 'kilometers' }
+          ) <= toleranceKm
+        )
+      }
+
+      if (part.type === 'LineString') {
+        const line = turf.lineString(
+          part.coordinates.map(coordinate => coordinate.slice(0, 2))
+        )
+
+        return (
+          Number(
+            turf.nearestPointOnLine(line, point, { units: 'kilometers' })
+              .properties?.dist
+          ) <= toleranceKm
+        )
+      }
+
+      if (part.type === 'Polygon') {
+        return turf.booleanPointInPolygon(point, {
+          type: 'Feature',
+          properties: {},
+          geometry: part
+        })
+      }
+    } catch (error) {
+      console.warn('Identifikasi fitur:', error)
+    }
+
+    return false
+  })
+}
+
+/* ---------- WARNA KLASIFIKASI ---------- */
+
+const CLASS_PALETTE = [
+  '#e6194b', '#3cb44b', '#4363d8', '#f58231',
+  '#911eb4', '#46f0f0', '#f032e6', '#bcf60c',
+  '#008080', '#9a6324', '#800000', '#808000',
+  '#000075', '#e6beff', '#fabed4', '#ffd8b1'
+]
+
+// Penggunaan lahan: warna dicocokkan dari kata kunci pada keterangan.
+const LAND_USE_COLOR_RULES = [
+  [/sawah/i, '#8bc34a'],
+  [/permukiman|pemukiman|perumahan|rumah|kampung/i, '#e57373'],
+  [/hutan/i, '#1b5e20'],
+  [/kebun|perkebunan/i, '#2e7d32'],
+  [/tegal|ladang|tegalan/i, '#d4a017'],
+  [/semak|belukar/i, '#9ccc65'],
+  [/sungai|danau|waduk|kolam|tambak|perairan|\bair\b/i, '#42a5f5'],
+  [/industri|pabrik/i, '#8e24aa'],
+  [/jasa|perdagangan|komersial|pasar/i, '#ff7043'],
+  [/kosong|terbuka/i, '#bcaaa4'],
+  [/makam|kuburan/i, '#78909c'],
+  [/ibadah|masjid|gereja|pura|vihara/i, '#00897b'],
+  [/pendidikan|sekolah|kampus/i, '#fbc02d'],
+  [/jalan/i, '#616161']
+]
+
+// Fungsi jalan: warna dicocokkan dari kata kunci pada fungsi jalan.
+const ROAD_FUNCTION_COLOR_RULES = [
+  [/tol/i, '#212121'],
+  [/arteri/i, '#d32f2f'],
+  [/kolektor/i, '#f57c00'],
+  [/lokal/i, '#1976d2'],
+  [/lingkungan/i, '#388e3c'],
+  [/setapak|gang|jalur/i, '#7b1fa2']
+]
+
+const CLASS_COLOR_RULES = {
+  penggunaan: LAND_USE_COLOR_RULES,
+  jalan: ROAD_FUNCTION_COLOR_RULES
+}
+
+/*
+  Membuat peta warna { nilaiKlasifikasi: warna } untuk satu layer.
+  Setiap kelas dijamin mendapat warna yang berbeda:
+  1) warna dari kata kunci (jika belum dipakai kelas lain)
+  2) warna dari palet cadangan
+  3) warna otomatis (HSL) jika palet habis
+*/
+function buildClassColorMap(layerId, collection) {
+  const rules = CLASS_COLOR_RULES[layerId] || []
+
+  const values = [
+    ...new Set(
+      (collection?.features || [])
+        .map(feature => getSpatialClassValue(layerId, feature.properties))
+        .filter(Boolean)
+    )
+  ].sort((a, b) => a.localeCompare(b, 'id'))
+
+  if (!values.length && collection?.features?.length) {
+    console.warn(
+      `[${layerId}] Kolom klasifikasi warna tidak ditemukan. Kolom yang tersedia:`,
+      Object.keys(collection.features[0]?.properties || {})
+    )
+  }
+
+  const colorMap = {}
+  const used = new Set()
+
+  values.forEach(value => {
+    const rule = rules.find(([pattern]) => pattern.test(value))
+
+    if (rule && !used.has(rule[1])) {
+      colorMap[value] = rule[1]
+      used.add(rule[1])
+    }
+  })
+
+  const pool = CLASS_PALETTE.filter(color => !used.has(color))
+  let poolIndex = 0
+  let hueIndex = 0
+
+  values.forEach(value => {
+    if (colorMap[value]) return
+
+    let color
+
+    if (poolIndex < pool.length) {
+      color = pool[poolIndex]
+      poolIndex += 1
+    } else {
+      color = `hsl(${Math.round((hueIndex * 137.508) % 360)}, 65%, 50%)`
+      hueIndex += 1
+    }
+
+    colorMap[value] = color
+    used.add(color)
+  })
+
+  return colorMap
 }
 
 /* =================================
@@ -920,49 +1260,7 @@ async function renderParcelMapImage(geometry, basemap = 'osm') {
     if (tile.image) ctx.drawImage(tile.image, tile.x, tile.y, 256, 256)
   })
 
-  // Persil di sekitar bidang (layer WMS GeoServer)
-  try {
-    const topLeft = worldPixelToLngLat(left, top, zoom)
-    const bottomRight = worldPixelToLngLat(
-      left + WIDTH,
-      top + HEIGHT,
-      zoom
-    )
-
-    const p1 = L.CRS.EPSG3857.project(
-      L.latLng(bottomRight.lat, topLeft.lng)
-    )
-    const p2 = L.CRS.EPSG3857.project(
-      L.latLng(topLeft.lat, bottomRight.lng)
-    )
-
-    const params = new URLSearchParams({
-      SERVICE: 'WMS',
-      VERSION: '1.1.1',
-      REQUEST: 'GetMap',
-      LAYERS: PERSIL_LAYER,
-      STYLES: '',
-      FORMAT: 'image/png',
-      TRANSPARENT: 'true',
-      SRS: 'EPSG:3857',
-      BBOX: [p1.x, p1.y, p2.x, p2.y].join(','),
-      WIDTH: String(WIDTH),
-      HEIGHT: String(HEIGHT)
-    })
-
-    const overlay = await loadImage(
-      `${GEOSERVER_URL}?${params.toString()}`,
-      { timeout: 9000 }
-    )
-
-    if (overlay) {
-      ctx.globalAlpha = 0.85
-      ctx.drawImage(overlay, 0, 0, WIDTH, HEIGHT)
-      ctx.globalAlpha = 1
-    }
-  } catch (error) {
-    console.error('Overlay persil PDF:', error)
-  }
+  // Overlay WMS dihilangkan; ekspor menggunakan basemap dan bidang terpilih.
 
   // Bidang terpilih
   const toCanvas = ([lng, lat]) => {
@@ -1089,35 +1387,15 @@ async function renderParcelMapImage(geometry, basemap = 'osm') {
 }
 
 // Mengambil geometri persil (EPSG:4326) dari GeoServer berdasarkan NOP
-async function fetchParcelGeometry(properties) {
-  const nopKey = Object.keys(properties || {}).find(
-    key => key.toLowerCase() === 'nop'
+async function fetchParcelGeometry(properties, parcelGeoJSON) {
+  const entry = Object.entries(properties || {}).find(([key]) => key.toLowerCase() === 'nop')
+  if (!entry || !parcelGeoJSON?.features) return null
+  const feature = parcelGeoJSON.features.find(item =>
+    Object.entries(item.properties || {}).some(([key, value]) =>
+      key.toLowerCase() === 'nop' && String(value ?? '').trim() === String(entry[1]).trim()
+    )
   )
-
-  if (!nopKey) return null
-
-  const nop = String(properties[nopKey]).replace(/'/g, "''")
-
-  const params = new URLSearchParams({
-    service: 'WFS',
-    version: '1.1.0',
-    request: 'GetFeature',
-    typeName: PERSIL_LAYER,
-    outputFormat: 'application/json',
-    srsName: 'EPSG:4326',
-    maxFeatures: '1',
-    CQL_FILTER: `nop='${nop}'`
-  })
-
-  const response = await fetch(
-    `/geoserver/wfs?${params.toString()}`
-  )
-
-  if (!response.ok) return null
-
-  const result = await response.json()
-
-  return result.features?.[0]?.geometry || null
+  return feature?.geometry || null
 }
 
 function toDMS(value, positive, negative) {
@@ -1141,7 +1419,8 @@ async function downloadParcelPDF(
   properties,
   analysis = null,
   basemap = 'osm',
-  restricted = false
+  restricted = false,
+  parcelGeoJSON = null
 ) {
   if (!properties) return
 
@@ -1250,7 +1529,7 @@ async function downloadParcelPDF(
   // Geometri belum ada / bukan lat-lon: ambil ulang dari GeoServer
   if (!geometryValid) {
     try {
-      geometry = await fetchParcelGeometry(properties)
+      geometry = await fetchParcelGeometry(properties, parcelGeoJSON)
 
       if (geometry) {
         parcelAnalysis = analyzeParcelGeometry({
@@ -1508,7 +1787,8 @@ function PersilPopup({
   onAnalyzeParcel,
   searchResultFeature,
   isVisible,
-  restricted = false
+  restricted = false,
+  opacity = 100
 }) {
   const map = useMap()
   const requestId = useRef(0)
@@ -1571,67 +1851,25 @@ function PersilPopup({
     onAnalyzeParcel(null)
   }
 
-  
-useMapEvents({
-  click(e) {
-    if (!isVisible || !persilGeoJSON?.features) return
 
-    if (
-      map.pm?.globalDrawModeEnabled?.() ||
-      map.pm?.globalEditModeEnabled?.() ||
-      map.pm?.globalRemovalModeEnabled?.()
-    ) {
-      return
-    }
+  // Identifikasi dilakukan pada fitur yang benar-benar diklik.
+  const handleParcelFeature = (feature, layer) => {
+    layer.on('click', event => {
+      event.originalEvent?.stopPropagation?.()
+      if (map.pm?.globalDrawModeEnabled?.() ||
+          map.pm?.globalEditModeEnabled?.() ||
+          map.pm?.globalRemovalModeEnabled?.()) return
 
-    const currentRequest = ++requestId.current
+      const parcelProperties = feature?.properties || {}
+      if (!Object.keys(parcelProperties).length) return
 
-    const clickedPoint = [
-      e.latlng.lng,
-      e.latlng.lat
-    ]
-
-    // Cari bidang yang berisi titik klik
-    const parcelFeature = [...persilGeoJSON.features]
-      .reverse()
-      .find(feature =>
-        isPointInGeometry(
-          clickedPoint,
-          feature.geometry
-        )
-      )
-
-      console.log('Titik diklik:', clickedPoint)
-console.log('Jumlah fitur:', persilGeoJSON.features.length)
-console.log('Persil ditemukan:', parcelFeature)
-
-    // Jika tidak ada bidang yang diklik
-    if (!parcelFeature) {
-      setPopupPosition(null)
-      setProperties(null)
-      setHighlight(null)
-      onSelectParcel(null)
-      onAnalyzeParcel(null)
-      return
-    }
-
-    const parcelProperties = parcelFeature.properties || {}
-
-    if (Object.keys(parcelProperties).length === 0) return
-
-    // Tampilkan informasi persil
-    setProperties(parcelProperties)
-    setPopupPosition(e.latlng)
-    setHighlight(parcelFeature.geometry)
-
-    onSelectParcel(parcelProperties)
-
-    // Analisis geometri langsung dari GeoJSON
-    onAnalyzeParcel(
-      analyzeParcelGeometry(parcelFeature)
-    )
+      setProperties(parcelProperties)
+      setPopupPosition(event.latlng)
+      setHighlight(feature.geometry || null)
+      onSelectParcel(parcelProperties)
+      onAnalyzeParcel(analyzeParcelGeometry(feature))
+    })
   }
-})
 
   const nopKeys = [
     'nop',
@@ -1652,12 +1890,12 @@ console.log('Persil ditemukan:', parcelFeature)
   )
 
   const excludedFields = [
-  'geom',
-  'geometry',
-  'the_geom',
-  'shape',
-  'nop'
-]
+    'geom',
+    'geometry',
+    'the_geom',
+    'shape',
+    'nop'
+  ]
 
   const visibleProperties = Object.entries(
     properties || {}
@@ -1669,282 +1907,185 @@ console.log('Persil ditemukan:', parcelFeature)
     (!restricted || isGuestVisibleField(key))
   )
 
-  if (!isVisible || !popupPosition || !properties) {
-    return null
-  }
+  if (!isVisible || !persilGeoJSON) return null
 
   return (
     <>
-      {highlight && (
-        <GeoJSON
-          key={`highlight-${popupPosition.lat}-${popupPosition.lng}`}
-          data={highlight}
-          style={{
-            className: 'parcel-selected-highlight',
-            color: '#d97706',
-            weight: 3,
-            fillColor: '#f59e0b',
-            fillOpacity: 0.25
-          }}
-        />
-      )}
-
-    <Popup
-      position={popupPosition}
-      maxWidth={340}
-      minWidth={250}
-      autoPan
-      closeOnClick={false}
-      closeButton
-      eventHandlers={{
-        remove: closePopup
-      }}
-    >
-      <div className="parcel-feature-popup">
-        <div className="parcel-popup-content">
-          {nopKey && !restricted && (
-            <div className="parcel-popup-row parcel-popup-nop">
-              <span>Nomor Objek Pajak (NOP)</span>
-              <strong>{String(properties[nopKey])}</strong>
-            </div>
-          )}
-
-          {visibleProperties.length > 0 ? (
-            visibleProperties.map(([key, value]) => (
-              <div className="parcel-popup-row" key={key}>
-                <span>{getParcelPropertyLabel(key)}</span>
-                <strong>{String(value)}</strong>
-              </div>
-            ))
-          ) : !nopKey || restricted ? (
-            <div className="parcel-popup-message">
-              Atribut persil belum tersedia.
-            </div>
-          ) : null}
-
-          {restricted && (
-            <div
+      <GeoJSON
+        key={`persil-features-${persilGeoJSON?.features?.length || 0}`}
+        data={persilGeoJSON}
+        style={feature => {
+          const statusHak =
+            feature?.properties?.status_hak ??
+            feature?.properties?.Status_Hak ??
+            feature?.properties?.STATUS_HAK
+          const fillColor = getStatusHakColor(statusHak)
+          return {
+            color: fillColor,
+            weight: 1,
+            fillColor,
+            fillOpacity: (opacity / 100) * 0.42
+          }
+        }}
+        onEachFeature={handleParcelFeature}
+      />
+      {popupPosition && properties && (
+        <>
+          {highlight && (
+            <GeoJSON
+              key={`highlight-${popupPosition.lat}-${popupPosition.lng}`}
+              data={highlight}
               style={{
-                marginTop: '10px',
-                padding: '9px 11px',
-                borderRadius: '8px',
-                background: '#fff7ec',
-                color: '#8a5a1f',
-                fontSize: '11px',
-                lineHeight: 1.6
+                className: 'parcel-selected-highlight',
+                color: '#d97706',
+                weight: 3,
+                fillColor: '#f59e0b',
+                fillOpacity: 0.25
               }}
-            >
-              Informasi terbatas untuk Guest. NOP, nilai pajak, dan
-              data pertanahan lengkap tersedia setelah{' '}
-              <Link
-                to="/login"
-                style={{ color: '#176b50', fontWeight: 700 }}
-              >
-                masuk atau daftar
-              </Link>
-              .
-            </div>
+            />
           )}
-        </div>
-      </div>
-    </Popup>
+
+          <Popup
+            position={popupPosition}
+            maxWidth={340}
+            minWidth={250}
+            autoPan
+            closeOnClick={false}
+            closeButton
+            eventHandlers={{
+              remove: closePopup
+            }}
+          >
+            <div className="parcel-feature-popup">
+              <div className="parcel-popup-content">
+                {nopKey && !restricted && (
+                  <div className="parcel-popup-row parcel-popup-nop">
+                    <span>Nomor Objek Pajak (NOP)</span>
+                    <strong>{String(properties[nopKey])}</strong>
+                  </div>
+                )}
+
+                {visibleProperties.length > 0 ? (
+                  visibleProperties.map(([key, value]) => (
+                    <div className="parcel-popup-row" key={key}>
+                      <span>{getParcelPropertyLabel(key)}</span>
+                      <strong>{String(value)}</strong>
+                    </div>
+                  ))
+                ) : !nopKey || restricted ? (
+                  <div className="parcel-popup-message">
+                    Atribut persil belum tersedia.
+                  </div>
+                ) : null}
+
+                {restricted && (
+                  <div
+                    style={{
+                      marginTop: '10px',
+                      padding: '9px 11px',
+                      borderRadius: '8px',
+                      background: '#fff7ec',
+                      color: '#8a5a1f',
+                      fontSize: '11px',
+                      lineHeight: 1.6
+                    }}
+                  >
+                    Informasi terbatas untuk Guest. NOP, nilai pajak, dan
+                    data pertanahan lengkap tersedia setelah{' '}
+                    <Link
+                      to="/login"
+                      style={{ color: '#176b50', fontWeight: 700 }}
+                    >
+                      masuk atau daftar
+                    </Link>
+                    .
+                  </div>
+                )}
+              </div>
+            </div>
+          </Popup>
+        </>
+      )}
     </>
   )
 }
 
 
 /* =================================
-   POPUP TOPONIMI & PENGGUNAAN LAHAN
+   POPUP TOPONIMI, PENGGUNAAN LAHAN & JALAN
 ================================= */
 
-// Cek apakah geometri (titik/garis/bidang) berada dalam format lat-lon
-function isLngLatGeometry(geometry) {
-  let coordinate = geometry?.coordinates
-
-  while (Array.isArray(coordinate) && Array.isArray(coordinate[0])) {
-    coordinate = coordinate[0]
-  }
-
-  return isLngLat(coordinate)
-}
-
-// Mengambil geometri fitur (EPSG:4326) dari GeoServer berdasarkan ID fitur
-async function fetchLayerGeometries(typeName, featureIds) {
-  if (!featureIds.length) return []
-
-  const params = new URLSearchParams({
-    service: 'WFS',
-    version: '1.1.0',
-    request: 'GetFeature',
-    typeName,
-    outputFormat: 'application/json',
-    srsName: 'EPSG:4326',
-    featureID: featureIds.join(',')
-  })
-
-  const response = await fetch(
-    `/geoserver/wfs?${params.toString()}`
-  )
-
-  if (!response.ok) return []
-
-  const result = await response.json()
-
-  return (result.features || [])
-    .map(feature => feature.geometry)
-    .filter(isLngLatGeometry)
-}
-
-function SpatialInfoPopup({ activeLayers }) {
+function SpatialInfoPopup({ activeLayers, spatialGeoJSON, classColorMaps }) {
   const map = useMap()
+  const popupRef = useRef(null)
 
   const [popupPosition, setPopupPosition] = useState(null)
   const [popupData, setPopupData] = useState([])
-  const [highlights, setHighlights] = useState([])
-  const [loading, setLoading] = useState(false)
 
-  const requestId = useRef(0)
+  // Id layer yang sedang aktif (dipakai untuk membersihkan popup)
+  const activeLayerIds = activeLayers.map(layer => layer.id).join('|')
 
-  const targetLayers = activeLayers.filter(layer =>
-    ['toponim', 'penggunaan'].includes(layer.id) &&
-    layer.wmsLayerName
-  )
+  // Jika sebuah layer dimatikan, bagian popup milik layer itu ikut dihapus.
+  // Jika tidak ada bagian tersisa, popup ditutup.
+  useEffect(() => {
+    const activeIds = activeLayerIds.split('|')
+
+    setPopupData(prev => {
+      const next = prev.filter(item => activeIds.includes(item.layerId))
+      return next.length === prev.length ? prev : next
+    })
+  }, [activeLayerIds])
+
+  // Sesuaikan ukuran popup setelah isinya berubah
+  useEffect(() => {
+    popupRef.current?.update?.()
+  }, [popupData])
 
   useMapEvents({
-    async click(e) {
-      if (targetLayers.length === 0) return
+    click(e) {
+      const point = turf.point([e.latlng.lng, e.latlng.lat])
 
-      if (
-        map.pm?.globalDrawModeEnabled?.() ||
-        map.pm?.globalEditModeEnabled?.() ||
-        map.pm?.globalRemovalModeEnabled?.()
-      ) {
-        return
-      }
+      // Toleransi klik dihitung dari piksel agar konsisten di semua zoom
+      const metersPerPixel =
+        (156543.03392 * Math.cos((e.latlng.lat * Math.PI) / 180)) /
+        2 ** map.getZoom()
 
-      const currentRequest = ++requestId.current
+      const toleranceKm = (metersPerPixel * CLICK_TOLERANCE_PX) / 1000
 
-      setPopupPosition(null)
-      setPopupData([])
-      setHighlights([])
-      setLoading(true)
+      const found = []
 
-      const size = map.getSize()
-      const bounds = map.getBounds()
+      activeLayers
+        .filter(layer => ['toponim', 'penggunaan', 'jalan'].includes(layer.id))
+        .forEach(layer => {
+          spatialGeoJSON?.[layer.id]?.features?.forEach(feature => {
+            if (!feature?.geometry) return
+            if (!isPointNearGeometry(point, feature.geometry, toleranceKm)) return
 
-      const sw = L.CRS.EPSG3857.project(bounds.getSouthWest())
-      const ne = L.CRS.EPSG3857.project(bounds.getNorthEast())
-
-      const bbox = [sw.x, sw.y, ne.x, ne.y].join(',')
-      const pixel = map.latLngToContainerPoint(e.latlng)
-
-      try {
-        const results = await Promise.all(
-          targetLayers.map(async layer => {
-            const params = new URLSearchParams({
-              SERVICE: 'WMS',
-              VERSION: '1.1.1',
-              REQUEST: 'GetFeatureInfo',
-              SRS: 'EPSG:3857',
-              BBOX: bbox,
-              WIDTH: String(size.x),
-              HEIGHT: String(size.y),
-              LAYERS: layer.wmsLayerName,
-              QUERY_LAYERS: layer.wmsLayerName,
-              INFO_FORMAT: 'application/json',
-              FEATURE_COUNT: '5',
-              X: String(Math.round(pixel.x)),
-              Y: String(Math.round(pixel.y)),
-              BUFFER: '10'
+            found.push({
+              layerName: layer.name,
+              layerId: layer.id,
+              properties: feature.properties || {},
+              geometry: feature.geometry
             })
-
-            try {
-              const response = await fetch(
-                `${GEOSERVER_URL}?${params.toString()}`
-              )
-
-              if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`)
-              }
-
-              const result = await response.json()
-
-              return (result.features || []).map(feature => ({
-                layerName: layer.name,
-                layerId: layer.id,
-                wmsLayerName: layer.wmsLayerName,
-                featureId: feature.id,
-                inlineGeometry: feature.geometry,
-                properties: feature.properties || {}
-              }))
-            } catch (error) {
-              console.error(
-                `GetFeatureInfo ${layer.name}:`,
-                error
-              )
-
-              return []
-            }
           })
-        )
-
-        if (currentRequest !== requestId.current) return
-
-        const features = results.flat().filter(item =>
-          Object.keys(item.properties).length > 0
-        )
-
-        setPopupData(features)
-        setPopupPosition(
-          features.length > 0 ? e.latlng : null
-        )
-
-        // Sorot objek yang diklik (penggunaan lahan & toponim)
-        const idsByLayer = {}
-        const inlineGeometries = []
-
-        features.forEach(item => {
-          if (item.featureId) {
-            if (!idsByLayer[item.wmsLayerName]) {
-              idsByLayer[item.wmsLayerName] = []
-            }
-
-            idsByLayer[item.wmsLayerName].push(item.featureId)
-          } else if (isLngLatGeometry(item.inlineGeometry)) {
-            inlineGeometries.push(item.inlineGeometry)
-          }
         })
 
-        Promise.all(
-          Object.entries(idsByLayer).map(([typeName, ids]) =>
-            fetchLayerGeometries(typeName, ids).catch(error => {
-              console.error('Sorot objek spasial:', error)
-              return []
-            })
-          )
-        ).then(groups => {
-          if (currentRequest !== requestId.current) return
+      const limited = found.slice(0, 8)
 
-          setHighlights([...groups.flat(), ...inlineGeometries])
-        })
-      } finally {
-        if (currentRequest === requestId.current) {
-          setLoading(false)
-        }
-      }
+      setPopupData(limited)
+      setPopupPosition(limited.length ? e.latlng : null)
     }
   })
 
-  if (!popupPosition) return null
+  if (!popupPosition || popupData.length === 0) return null
 
   return (
     <>
-      {highlights.map((geometry, index) => (
+      {popupData.map((item, index) => (
         <GeoJSON
-          key={`spatial-highlight-${index}-${popupPosition.lat}-${popupPosition.lng}`}
-          data={geometry}
+          key={`spatial-highlight-${item.layerId}-${index}-${popupPosition.lat}`}
+          data={item.geometry}
           style={{
-            className: 'parcel-selected-highlight',
             color: '#d97706',
             weight: 3,
             fillColor: '#f59e0b',
@@ -1952,53 +2093,34 @@ function SpatialInfoPopup({ activeLayers }) {
           }}
           pointToLayer={(feature, latlng) =>
             L.circleMarker(latlng, {
-              className: 'parcel-selected-highlight',
-              radius: 11,
+              radius: 9,
               color: '#d97706',
               weight: 3,
               fillColor: '#f59e0b',
-              fillOpacity: 0.3
+              fillOpacity: 0.35
             })
           }
         />
       ))}
 
-    <Popup
-      position={popupPosition}
-      maxWidth={360}
-      minWidth={260}
-      autoPan
-      closeButton
-      closeOnClick={false}
-      eventHandlers={{
-        remove: () => {
-          setPopupPosition(null)
-          setHighlights([])
-        }
-      }}
-    >
-      <div className="parcel-feature-popup">
-        {loading ? (
-          <div className="parcel-popup-message">
-            Memuat informasi...
-          </div>
-        ) : popupData.length > 0 ? (
-          popupData.map((item, index) => {
-            const excludedFields = [
-              'geom',
-              'geometry',
-              'the_geom',
-              'shape'
-            ]
-
-            const properties = Object.entries(
-              item.properties
-            ).filter(([key, value]) =>
-              value !== null &&
-              value !== undefined &&
-              value !== '' &&
-              !excludedFields.includes(key.toLowerCase())
-            )
+      <Popup
+        ref={popupRef}
+        position={popupPosition}
+        maxWidth={360}
+        minWidth={260}
+        autoPan
+        closeButton
+        closeOnClick={false}
+        eventHandlers={{
+          remove: () => {
+            setPopupPosition(null)
+            setPopupData([])
+          }
+        }}
+      >
+        <div className="parcel-feature-popup">
+          {popupData.map((item, index) => {
+            const rows = getSpatialPopupRows(item.layerId, item.properties)
 
             return (
               <div
@@ -2009,26 +2131,50 @@ function SpatialInfoPopup({ activeLayers }) {
                   {item.layerName}
                 </div>
 
-                {properties.map(([key, value]) => (
-                  <div className="parcel-popup-row" key={key}>
-                    <span>{key.replaceAll('_', ' ')}</span>
-                    <strong>{String(value)}</strong>
+                {rows.length > 0 ? (
+                  rows.map(([label, value, isClass], rowIndex) => {
+                    const swatchColor = isClass
+                      ? classColorMaps?.[item.layerId]?.[String(value).trim()]
+                      : null
+
+                    return (
+                      <div
+                        className="parcel-popup-row"
+                        key={`${label}-${rowIndex}`}
+                      >
+                        <span>{label}</span>
+                        <strong>
+                          {swatchColor && (
+                            <span
+                              style={{
+                                display: 'inline-block',
+                                width: 10,
+                                height: 10,
+                                borderRadius: item.layerId === 'toponim' ? '50%' : 2,
+                                background: swatchColor,
+                                marginRight: 6,
+                                border: '1px solid rgba(0,0,0,0.25)'
+                              }}
+                            />
+                          )}
+                          {String(value)}
+                        </strong>
+                      </div>
+                    )
+                  })
+                ) : (
+                  <div className="parcel-popup-message">
+                    Atribut belum tersedia.
                   </div>
-                ))}
+                )}
               </div>
             )
-          })
-        ) : (
-          <div className="parcel-popup-message">
-            Tidak ditemukan informasi pada lokasi ini.
-          </div>
-        )}
-      </div>
-    </Popup>
+          })}
+        </div>
+      </Popup>
     </>
   )
 }
-
 
 /* =================================
    SCALE BAR
@@ -2218,8 +2364,6 @@ function LayerManagement({
   moveLayer
 }) {
   // Grup dibuat langsung dari data layers.
-  // Dengan begitu, tidak ada lagi variabel layerGroups
-  // yang belum dideklarasikan.
   const layerGroups = getLayerGroups(layers)
 
   const [expandedGroups, setExpandedGroups] = useState({})
@@ -2503,7 +2647,7 @@ function LayerManagement({
 
           <div className="layer-panel-footer">
             <span className="layer-pending-dot"></span>
-            Layer yang belum tersedia belum dapat ditampilkan pada peta.
+            Layer yang API-nya belum tersedia tidak dapat ditampilkan pada peta.
           </div>
         </div>
       )}
@@ -2644,69 +2788,13 @@ function PetaPersil() {
   const [coordinates, setCoordinates] = useState(null)
   const [locationMessage, setLocationMessage] = useState('')
   const [selectedParcel, setSelectedParcel] = useState(null)
-const [selectedParcelAnalysis, setSelectedParcelAnalysis] = useState(null)
+  const [selectedParcelAnalysis, setSelectedParcelAnalysis] = useState(null)
   const [uploadedLayers, setUploadedLayers] = useState([])
   const [persilGeoJSON, setPersilGeoJSON] = useState(null)
-const [persilLoading, setPersilLoading] = useState(true)
-const [persilError, setPersilError] = useState('')
-const { isGuest, loading: authLoading, user } = useAuth()
-
-useEffect(() => {
-  if (authLoading) return
-
-  let cancelled = false
-
-  const fetchPersil = async () => {
-    try {
-      setPersilLoading(true)
-      setPersilError('')
-
-      // Gunakan token Firebase terbaru, termasuk token Guest (anonymous).
-      const firebaseUser = auth.currentUser
-      const token = firebaseUser
-        ? await firebaseUser.getIdToken()
-        : localStorage.getItem('landwise_token')
-
-      if (!token) {
-        throw new Error('Token autentikasi belum tersedia. Silakan masuk kembali.')
-      }
-
-      const response = await fetch(
-        'https://landwise-api.vercel.app/map/persil',
-        {
-          headers: {
-            Authorization: `Bearer ${token}`
-          }
-        }
-      )
-
-      if (!response.ok) {
-        const message = response.status === 401
-          ? 'Sesi autentikasi tidak valid atau kedaluwarsa. Silakan masuk kembali.'
-          : `Gagal mengambil data persil (HTTP ${response.status}).`
-        throw new Error(message)
-      }
-
-      const data = await response.json()
-      if (data?.type !== 'FeatureCollection' || !Array.isArray(data.features)) {
-        throw new Error('Format data persil dari API tidak valid.')
-      }
-
-      if (!cancelled) setPersilGeoJSON(data)
-    } catch (error) {
-      console.error('Gagal mengambil GeoJSON persil:', error)
-      if (!cancelled) setPersilError(error.message || 'Gagal memuat data persil.')
-    } finally {
-      if (!cancelled) setPersilLoading(false)
-    }
-  }
-
-  fetchPersil()
-
-  return () => {
-    cancelled = true
-  }
-}, [authLoading, user?.uid])
+  const [persilLoading, setPersilLoading] = useState(true)
+  const [persilError, setPersilError] = useState('')
+  const [spatialGeoJSON, setSpatialGeoJSON] = useState({})
+  const { isGuest, loading: authLoading, user } = useAuth()
 
   const [resetKey, setResetKey] = useState(0)
   const [pdfLoading, setPdfLoading] = useState(false)
@@ -2714,6 +2802,89 @@ useEffect(() => {
   const [layers, setLayers] = useState(
     initialLayers.map(layer => ({ ...layer }))
   )
+
+  useEffect(() => {
+    if (authLoading) return
+
+    let cancelled = false
+
+    const fetchPersil = async () => {
+      try {
+        setPersilLoading(true)
+        setPersilError('')
+
+        // Gunakan token Firebase terbaru, termasuk token Guest (anonymous).
+        const firebaseUser = auth.currentUser
+        const token = firebaseUser
+          ? await firebaseUser.getIdToken()
+          : localStorage.getItem('landwise_token')
+
+        if (!token) {
+          throw new Error('Token autentikasi belum tersedia. Silakan masuk kembali.')
+        }
+
+        const response = await fetch(
+          'https://landwise-api.vercel.app/map/persil',
+          {
+            headers: {
+              Authorization: `Bearer ${token}`
+            }
+          }
+        )
+
+        if (!response.ok) {
+          const message = response.status === 401
+            ? 'Sesi autentikasi tidak valid atau kedaluwarsa. Silakan masuk kembali.'
+            : `Gagal mengambil data persil (HTTP ${response.status}).`
+          throw new Error(message)
+        }
+
+        const data = await response.json()
+        if (data?.type !== 'FeatureCollection' || !Array.isArray(data.features)) {
+          throw new Error('Format data persil dari API tidak valid.')
+        }
+
+        if (!cancelled) setPersilGeoJSON(data)
+      } catch (error) {
+        console.error('Gagal mengambil GeoJSON persil:', error)
+        if (!cancelled) setPersilError(error.message || 'Gagal memuat data persil.')
+      } finally {
+        if (!cancelled) setPersilLoading(false)
+      }
+    }
+
+    fetchPersil()
+
+    return () => {
+      cancelled = true
+    }
+  }, [authLoading, user?.uid])
+
+  useEffect(() => {
+    let cancelled = false
+    const defs = [['penggunaan', 'Penggunaan Lahan'], ['jalan', 'Jaringan Jalan'], ['toponim', 'Toponimi']]
+    Promise.all(defs.map(async ([id, label]) => {
+      try { return [id, await readGeoJSONResponse(await fetch(MAP_ENDPOINTS[id]), label), null] }
+      catch (error) { console.error(`Gagal memuat ${label}:`, error); return [id, null, error] }
+    })).then(results => {
+      if (cancelled) return
+      const data = {}, failed = new Set()
+      results.forEach(([id, geojson, error]) => { if (geojson) data[id] = geojson; if (error) failed.add(id) })
+      setSpatialGeoJSON(data)
+      setLayers(prev => prev.map(layer => ['penggunaan', 'jalan', 'toponim'].includes(layer.id)
+        ? { ...layer, available: !failed.has(layer.id), visible: failed.has(layer.id) ? false : layer.visible,
+            source: failed.has(layer.id) ? 'API belum tersedia' : 'LANDWISE API / PostGIS' }
+        : layer))
+    })
+    return () => { cancelled = true }
+  }, [])
+
+  // Peta warna klasifikasi: Penggunaan Lahan (keterangan) & Jalan (fungsi jalan)
+  const classColorMaps = useMemo(() => ({
+    penggunaan: buildClassColorMap('penggunaan', spatialGeoJSON.penggunaan),
+    jalan: buildClassColorMap('jalan', spatialGeoJSON.jalan),
+    toponim: buildClassColorMap('toponim', spatialGeoJSON.toponim)
+  }), [spatialGeoJSON])
 
   const basemaps = {
     osm: {
@@ -2735,56 +2906,20 @@ useEffect(() => {
 
   const handleSearch = async event => {
     event?.preventDefault()
-
     const keyword = search.trim()
     if (!keyword) return
-
     setSearchLoading(true)
     setShowSearchResults(true)
-
     try {
-      const safeKeyword = keyword.replace(/'/g, "''")
-
-      const params = new URLSearchParams({
-        service: 'WFS',
-        version: '1.1.0',
-        request: 'GetFeature',
-        typeName: PERSIL_LAYER,
-        outputFormat: 'application/json',
-        srsName: 'EPSG:4326',
-        maxFeatures: '1',
-        CQL_FILTER: `nop='${safeKeyword}'`
-      })
-
-      const response = await fetch(
-        `/geoserver/wfs?${params.toString()}`
-      )
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`)
-      }
-
-      const result = await response.json()
-      const feature = result.features?.[0]
-
-      if (!feature) {
-        setSearchResults([])
-        alert('Persil dengan NOP tersebut tidak ditemukan.')
-        return
-      }
-
+      const feature = persilGeoJSON?.features?.find(item =>
+        Object.entries(item.properties || {}).some(([key, value]) =>
+          key.toLowerCase() === 'nop' && String(value ?? '').trim().toLowerCase() === keyword.toLowerCase()))
+      if (!feature) { setSearchResults([]); alert('Persil dengan NOP tersebut tidak ditemukan.'); return }
       setSearchResults([feature])
       setSearchResultFeature(null)
-
-      setTimeout(() => {
-        setSearchResultFeature(feature)
-      }, 50)
-    } catch (error) {
-      console.error('Pencarian persil:', error)
-      alert('Pencarian gagal. Periksa koneksi GeoServer.')
-    } finally {
-      setSearchLoading(false)
-    }
+      setTimeout(() => setSearchResultFeature(feature), 50)
+    } catch (error) { console.error('Pencarian persil:', error); alert('Pencarian persil gagal.') }
+    finally { setSearchLoading(false) }
   }
 
   const selectSearchResult = feature => {
@@ -2808,7 +2943,8 @@ useEffect(() => {
         selectedParcel,
         selectedParcelAnalysis,
         basemap,
-        isGuest
+        isGuest,
+        persilGeoJSON
       )
     } catch (error) {
       console.error('Unduh PDF persil:', error)
@@ -2875,7 +3011,7 @@ useEffect(() => {
   return (
     <div className="parcel-page">
       <div className="parcel-map-container">
-        
+
 
         <MapContainer
           center={INITIAL_CENTER}
@@ -2894,51 +3030,47 @@ useEffect(() => {
             maxZoom={MAX_ZOOM}
           />
 
-          
-{activeLayers.map((layer, index) => {
-  // Layer Persil Tanah menggunakan GeoJSON dari FastAPI
-  if (layer.id === 'persil') {
-    return persilGeoJSON ? (
-      <GeoJSON
-        key={`geojson-persil-${resetKey}`}
-        data={persilGeoJSON}
-        style={feature => {
-          const statusHak =
-            feature?.properties?.status_hak ??
-            feature?.properties?.Status_Hak ??
-            feature?.properties?.STATUS_HAK
 
-          const fillColor = getStatusHakColor(statusHak)
+          {activeLayers.map(layer => {
+            // Layer Persil Tanah menggunakan GeoJSON dari FastAPI
+            if (layer.id === 'persil') return null
 
-          return {
-            color: fillColor,
-            weight: 1,
-            fillColor,
-            fillOpacity: (layer.opacity / 100) * 0.42
-          }
-        }}
-      />
-    ) : null
-  }
+            const collection = spatialGeoJSON?.[layer.id]
+            if (!collection) return null
 
-  // Layer lainnya sementara tetap menggunakan GeoServer
-  return layer.wmsLayerName ? (
-    <WMSTileLayer
-      key={`wms-${layer.id}`}
-      url={GEOSERVER_URL}
-      layers={layer.wmsLayerName}
-      format="image/png"
-      transparent
-      version="1.1.1"
-      opacity={layer.opacity / 100}
-      zIndex={400 + activeLayers.length - index}
-      maxZoom={MAX_ZOOM}
-      updateWhenZooming={false}
-      updateWhenIdle
-      keepBuffer={3}
-    />
-  ) : null
-})}
+            const opacity = layer.opacity / 100
+
+            return (
+              <GeoJSON
+                key={`geojson-${layer.id}-${resetKey}`}
+                data={collection}
+                style={feature => {
+                  // Warna berdasarkan klasifikasi (keterangan / fungsi jalan)
+                  const color = getFeatureColor(layer, feature, classColorMaps)
+
+                  return {
+                    color,
+                    weight: layer.id === 'jalan' ? 3.5 : 1.8,
+                    opacity,
+                    fillColor: color,
+                    fillOpacity: layer.id === 'penggunaan' ? opacity * 0.5 : opacity * 0.22
+                  }
+                }}
+                pointToLayer={(feature, latlng) => {
+                  const color = getFeatureColor(layer, feature, classColorMaps)
+
+                  return L.circleMarker(latlng, {
+                    radius: 6,
+                    color: '#ffffff',
+                    weight: 1.5,
+                    opacity,
+                    fillColor: color,
+                    fillOpacity: opacity * 0.95
+                  })
+                }}
+              />
+            )
+          })}
 
 
           {uploadedLayers.map(layer => (
@@ -2971,20 +3103,23 @@ useEffect(() => {
           />
 
           <PersilPopup
-  key={`persil-${resetKey}`}
-  persilGeoJSON={persilGeoJSON}
-  onSelectParcel={setSelectedParcel}
-  onAnalyzeParcel={setSelectedParcelAnalysis}
-  searchResultFeature={searchResultFeature}
-  restricted={isGuest}
-  isVisible={activeLayers.some(
-    layer => layer.id === 'persil'
-  )}
-/>
+            key={`persil-${resetKey}`}
+            persilGeoJSON={persilGeoJSON}
+            onSelectParcel={setSelectedParcel}
+            onAnalyzeParcel={setSelectedParcelAnalysis}
+            searchResultFeature={searchResultFeature}
+            restricted={isGuest}
+            isVisible={activeLayers.some(
+              layer => layer.id === 'persil'
+            )}
+            opacity={layers.find(layer => layer.id === 'persil')?.opacity ?? 100}
+          />
 
           <SpatialInfoPopup
             key={`spatial-${resetKey}`}
             activeLayers={activeLayers}
+            spatialGeoJSON={spatialGeoJSON}
+            classColorMaps={classColorMaps}
           />
 
           <MapMeasurement key={`measure-${resetKey}`} />
@@ -3181,54 +3316,71 @@ useEffect(() => {
           <div className="parcel-legend">
             <strong>Legenda Peta Persil</strong>
 
-            {activeLayers.map(layer => (
-              <div
-                className="parcel-legend-layer"
-                key={layer.id}
-              >
-                <span className="parcel-legend-layer-title">
-                  {layer.name}
-                </span>
+            {activeLayers.map(layer => {
+              const classEntries = Object.entries(classColorMaps[layer.id] || {})
 
-                {layer.id === 'persil' ? (
-                  <div className="parcel-legend-status-list">
-                    {STATUS_HAK_LEGEND.map(item => (
-                      <div className="parcel-legend-item" key={item.label}>
-                        <span
-                          className="legend-symbol legend-polygon"
-                          style={{
-                            backgroundColor: item.color,
-                            opacity: layer.opacity / 100
-                          }}
-                        />
-                        <span>{item.label}</span>
-                      </div>
-                    ))}
-                  </div>
-                ) : layer.wmsLayerName ? (
-                  <img
-                    className="parcel-geoserver-legend"
-                    src={getLegendUrl(layer.wmsLayerName)}
-                    alt={`Legenda ${layer.name}`}
-                    onError={e => {
-                      e.currentTarget.style.display = 'none'
-                    }}
-                  />
-                ) : (
-                  <div className="parcel-legend-item">
-                    <span
-                      className="legend-symbol legend-polygon"
-                      style={{
-                        backgroundColor: layer.color,
-                        opacity: layer.opacity / 100
-                      }}
-                    />
+              return (
+                <div
+                  className="parcel-legend-layer"
+                  key={layer.id}
+                >
+                  <span className="parcel-legend-layer-title">
+                    {layer.name}
+                  </span>
 
-                    <span>{layer.name}</span>
-                  </div>
-                )}
-              </div>
-            ))}
+                  {layer.id === 'persil' ? (
+                    <div className="parcel-legend-status-list">
+                      {STATUS_HAK_LEGEND.map(item => (
+                        <div className="parcel-legend-item" key={item.label}>
+                          <span
+                            className="legend-symbol legend-polygon"
+                            style={{
+                              backgroundColor: item.color,
+                              opacity: layer.opacity / 100
+                            }}
+                          />
+                          <span>{item.label}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : classEntries.length > 0 ? (
+                    // Legenda klasifikasi: Penggunaan Lahan (keterangan) & Jalan (fungsi)
+                    <div
+                      className="parcel-legend-status-list"
+                      style={{ maxHeight: 170, overflowY: 'auto', overflowX: 'hidden', minWidth: 0 }}
+                    >
+                      {classEntries.map(([label, color]) => (
+                        <div className="parcel-legend-item" key={label}>
+                          <span
+                            className="legend-symbol legend-polygon"
+                            style={{
+                              backgroundColor: color,
+                              opacity: layer.opacity / 100,
+                              borderRadius:
+                                layer.id === 'jalan'
+                                  ? '1px'
+                                  : layer.type === 'Point'
+                                    ? '50%'
+                                    : '3px',
+                              height: layer.id === 'jalan' ? 5 : undefined
+                            }}
+                          />
+                          <span>{label}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="parcel-legend-item">
+                      <span className="legend-symbol legend-polygon" style={{
+                        backgroundColor: layer.color, opacity: layer.opacity / 100,
+                        borderRadius: layer.type === 'Point' ? '50%' : '3px'
+                      }} />
+                      <span>{layer.name}</span>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
           </div>
         )}
 
@@ -3269,7 +3421,7 @@ useEffect(() => {
           </div>
         </div>
 
-            </div>
+      </div>
     </div>
   )
 }
