@@ -3,7 +3,6 @@ import React, { useEffect, useMemo, useState } from 'react'
 import {
   MapContainer,
   TileLayer,
-  WMSTileLayer,
   GeoJSON,
   useMap,
   useMapEvents
@@ -16,16 +15,53 @@ import useSpatialFindings from '../spatial/useSpatialFindings.js'
 import FindingsPanel from '../spatial/FindingsPanel.jsx'
 
 // ==========================================
-// GEOSERVER CONFIGURATION
+// LANDWISE API CONFIGURATION
 // ==========================================
 
-const WFS_URL = '/geoserver/wfs'
-const WMS_URL = '/geoserver/wms'
+const API_URL = (import.meta.env.VITE_API_URL || 'https://landwise-api.vercel.app').replace(/\/$/, '')
+const ROAD_URL = `${API_URL}/map/jaringan-jalan`
+const LANDUSE_URL = `${API_URL}/map/penggunaan-lahan`
+const TOPONIMI_URL = `${API_URL}/map/toponimi`
+const PERSIL_URL = `${API_URL}/map/persil`
 
-const PERSIL_LAYER = 'landwise:v_persil_publik'
-const ROAD_LAYER = 'landwise:jaringan_jalan'
-const LANDUSE_LAYER = 'landwise:penggunaan_lahan'
-const TOPONIMI_LAYER = 'landwise:toponimi'
+async function readApiJson(response, label) {
+  const contentType = response.headers.get('content-type') || ''
+  const body = await response.text()
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`
+    try {
+      const parsed = JSON.parse(body)
+      detail = parsed.detail || parsed.message || detail
+    } catch {
+      detail = body.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 180) || detail
+    }
+    throw new Error(`${label}: ${detail}`)
+  }
+  if (!contentType.toLowerCase().includes('json')) {
+    throw new Error(`${label}: server tidak mengirim JSON. Periksa URL API dan endpoint.`)
+  }
+  try { return JSON.parse(body) } catch {
+    throw new Error(`${label}: format JSON dari server tidak valid.`)
+  }
+}
+
+async function fetchPublicGeoJson(url, label) {
+  const response = await fetch(url)
+  const data = await readApiJson(response, label)
+  if (!Array.isArray(data?.features)) throw new Error(`${label}: data GeoJSON tidak valid.`)
+  return data
+}
+
+async function fetchParcelGeoJson() {
+  const token = localStorage.getItem('landwise_token')
+  if (!token) throw new Error('Sesi login tidak ditemukan. Silakan login kembali untuk membuka peta persil.')
+  const response = await fetch(PERSIL_URL, {
+    headers: { Authorization: `Bearer ${token}` }
+  })
+  const data = await readApiJson(response, 'Gagal mengambil bidang tanah')
+  if (!Array.isArray(data?.features)) throw new Error('Respons data persil bukan GeoJSON FeatureCollection.')
+  return data
+}
 
 const INITIAL_CENTER = [-7.618974, 110.189347]
 const INITIAL_ZOOM = 15
@@ -150,39 +186,6 @@ function formatNumber(value, decimals = 2) {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals
   })
-}
-
-// ==========================================
-// FETCH GEOJSON FROM GEOSERVER
-// ==========================================
-
-async function fetchGeoServerLayer(layerName) {
-  const params = new URLSearchParams({
-    service: 'WFS',
-    version: '1.1.0',
-    request: 'GetFeature',
-    typeName: layerName,
-    outputFormat: 'application/json',
-    srsName: 'EPSG:4326'
-  })
-
-  const response = await fetch(
-    `${WFS_URL}?${params.toString()}`
-  )
-
-  if (!response.ok) {
-    throw new Error(
-      `Gagal mengambil ${layerName} (${response.status}).`
-    )
-  }
-
-  const data = await response.json()
-
-  if (!Array.isArray(data?.features)) {
-    throw new Error(`Format data ${layerName} tidak valid.`)
-  }
-
-  return data
 }
 
 // ==========================================
@@ -740,68 +743,8 @@ function MapBasemap({ basemap }) {
 // MAP CLICK - GET FEATURE INFO
 // ==========================================
 
-function ParcelMapClick({ onParcelSelected, onError }) {
-  const map = useMap()
-
-  useMapEvents({
-    async click(event) {
-      const point = map.latLngToContainerPoint(event.latlng)
-      const size = map.getSize()
-      const bounds = map.getBounds()
-
-      const params = new URLSearchParams({
-        service: 'WMS',
-        version: '1.1.1',
-        request: 'GetFeatureInfo',
-        layers: PERSIL_LAYER,
-        query_layers: PERSIL_LAYER,
-        styles: '',
-        bbox: bounds.toBBoxString(),
-        width: String(size.x),
-        height: String(size.y),
-        srs: 'EPSG:4326',
-        x: String(Math.round(point.x)),
-        y: String(Math.round(point.y)),
-        info_format: 'application/json',
-        feature_count: '5'
-      })
-
-      try {
-        const response = await fetch(
-          `${WMS_URL}?${params.toString()}`
-        )
-
-        if (!response.ok) {
-          throw new Error(
-            `GetFeatureInfo gagal (${response.status}).`
-          )
-        }
-
-        const data = await response.json()
-        const feature = data.features?.[0]
-
-        if (!feature) {
-          onError('Tidak ditemukan persil pada lokasi yang diklik.')
-          return
-        }
-
-        if (!feature.geometry) {
-          onError('Geometri persil tidak tersedia.')
-          return
-        }
-
-        onParcelSelected(feature)
-      } catch (error) {
-        console.error('Klik persil:', error)
-
-        onError(
-          error.message ||
-          'Gagal mengambil informasi persil dari GeoServer.'
-        )
-      }
-    }
-  })
-
+function ParcelMapClick() {
+  // Persil dipilih langsung dari layer GeoJSON, tanpa WMS GetFeatureInfo.
   return null
 }
 
@@ -1305,6 +1248,8 @@ export default function AnalisisSpasial() {
   const [search, setSearch] = useState('')
 
   const [selectedFeature, setSelectedFeature] = useState(null)
+  const [parcels, setParcels] = useState(null)
+  const [parcelError, setParcelError] = useState('')
   const [geometryResult, setGeometryResult] = useState(null)
 
   const [loading, setLoading] = useState(false)
@@ -1372,6 +1317,26 @@ const changeLayerOpacity = (layer, value) => {
 
 
   // ========================================
+  // FETCH PARCEL DATA FROM LANDWISE API
+  useEffect(() => {
+    let isMounted = true
+    const loadParcels = async () => {
+      try {
+        const data = await fetchParcelGeoJson()
+        if (isMounted) {
+          setParcels(data)
+          setParcelError('')
+        }
+      } catch (err) {
+        console.error('Pengambilan data persil:', err)
+        if (isMounted) setParcelError(err.message || 'Data persil gagal dimuat.')
+      }
+    }
+    loadParcels()
+    return () => { isMounted = false }
+  }, [])
+
+  // ========================================
   // FETCH ROAD NETWORK
   // ========================================
 
@@ -1383,7 +1348,7 @@ const changeLayerOpacity = (layer, value) => {
       setRoadError('')
 
       try {
-        const data = await fetchGeoServerLayer(ROAD_LAYER)
+        const data = await fetchPublicGeoJson(ROAD_URL, 'Gagal mengambil jaringan jalan')
 
         if (!isMounted) return
 
@@ -1426,7 +1391,7 @@ const changeLayerOpacity = (layer, value) => {
       setLanduseError('')
 
       try {
-        const data = await fetchGeoServerLayer(LANDUSE_LAYER)
+        const data = await fetchPublicGeoJson(LANDUSE_URL, 'Gagal mengambil penggunaan lahan')
         const validFeatures = getValidLanduseFeatures(data)
 
         if (!validFeatures.length) {
@@ -1474,7 +1439,7 @@ const changeLayerOpacity = (layer, value) => {
       setFacilityError('')
 
       try {
-        const data = await fetchGeoServerLayer(TOPONIMI_LAYER)
+        const data = await fetchPublicGeoJson(TOPONIMI_URL, 'Gagal mengambil toponimi')
         const validFeatures = getValidFacilityFeatures(data)
 
         if (!validFeatures.length) {
@@ -1574,7 +1539,7 @@ const changeLayerOpacity = (layer, value) => {
   }, [selectedFeature, toponimi])
 
   // ========================================
-  // SEARCH PARCEL FROM GEOSERVER
+  // SEARCH PARCEL FROM LOADED GEOJSON DATA
   // ========================================
 
   const handleSearch = async () => {
@@ -1595,43 +1560,17 @@ const changeLayerOpacity = (layer, value) => {
     setFacilityResult(null)
 
     try {
-      const safeKeyword = keyword.replace(/'/g, "''")
-
-      const params = new URLSearchParams({
-        service: 'WFS',
-        version: '1.1.0',
-        request: 'GetFeature',
-        typeName: PERSIL_LAYER,
-        outputFormat: 'application/json',
-        srsName: 'EPSG:4326',
-        maxFeatures: '1',
-        CQL_FILTER: `nop='${safeKeyword}'`
+      if (!parcels?.features?.length) {
+        throw new Error(parcelError || 'Data persil belum berhasil dimuat. Muat ulang halaman atau login kembali.')
+      }
+      const normalizedKeyword = keyword.toLowerCase()
+      const feature = parcels.features.find(item => {
+        const properties = item.properties || {}
+        const nop = properties.nop ?? properties.NOP ?? ''
+        return String(nop).trim().toLowerCase() === normalizedKeyword
       })
-
-      const response = await fetch(
-        `${WFS_URL}?${params.toString()}`
-      )
-
-      if (!response.ok) {
-        throw new Error(
-          `Server GeoServer merespons ${response.status}.`
-        )
-      }
-
-      const data = await response.json()
-
-      if (!data.features?.length) {
-        throw new Error(
-          'Persil dengan NOP tersebut tidak ditemukan.'
-        )
-      }
-
-      const feature = data.features[0]
-
-      if (!feature.geometry) {
-        throw new Error('Geometri persil tidak tersedia.')
-      }
-
+      if (!feature) throw new Error('Persil dengan NOP tersebut tidak ditemukan atau NOP tidak tersedia untuk akun ini.')
+      if (!feature.geometry) throw new Error('Geometri persil tidak tersedia.')
       handleParcelSelected(feature)
     } catch (err) {
       console.error('Pencarian persil:', err)
@@ -1778,6 +1717,13 @@ const changeLayerOpacity = (layer, value) => {
 
         {/* ERROR */}
 
+        {parcelError && !parcels && (
+          <div className="spatial-error">
+            <span>ⓘ</span>
+            {parcelError}
+          </div>
+        )}
+
         {error && (
           <div className="spatial-error">
             <span>ⓘ</span>
@@ -1849,17 +1795,30 @@ const changeLayerOpacity = (layer, value) => {
       onCoordinateChange={setMapCoordinate}
     />
 
-    {/* PERSIL */}
-
-    {layerVisibility.persil && (
-      <WMSTileLayer
-        url={WMS_URL}
-        layers={PERSIL_LAYER}
-        format="image/png"
-        transparent={true}
-        version="1.1.1"
-        styles=""
-        opacity={layerOpacity.persil}
+    {/* PERSIL DARI FASTAPI */}
+    {layerVisibility.persil && parcels && (
+      <GeoJSON
+        key={`landwise-parcels-${parcels.features.length}`}
+        data={parcels}
+        style={feature => {
+          const status = String(feature.properties?.status_hak ?? feature.properties?.Status_Hak ?? '').trim().toLowerCase()
+          const colors = {
+            'hak milik': '#198754',
+            'hak pakai': '#E5A323',
+            'hak pengelolaan': '#3478C8'
+          }
+          const color = colors[status] || '#999999'
+          return {
+            color,
+            weight: 0.8,
+            opacity: layerOpacity.persil,
+            fillColor: color,
+            fillOpacity: 0.28 * layerOpacity.persil
+          }
+        }}
+        onEachFeature={(feature, layer) => {
+          layer.on('click', () => handleParcelSelected(feature))
+        }}
       />
     )}
 
@@ -1894,13 +1853,6 @@ const changeLayerOpacity = (layer, value) => {
           opacity={layerOpacity.toponimi}
         />
       )}
-
-    {/* CLICK PARCEL */}
-
-    <ParcelMapClick
-      onParcelSelected={handleParcelSelected}
-      onError={setError}
-    />
 
     {/* SELECTED PARCEL */}
 
@@ -2190,7 +2142,7 @@ const changeLayerOpacity = (layer, value) => {
             {activeAnalysis === 'aksesibilitas' && (
               <p className="spatial-road-status">
                 {roadLoading
-                  ? 'Memuat jaringan jalan dari GeoServer...'
+                  ? 'Memuat jaringan jalan dari LANDWISE API...'
                   : roads
                     ? `${getValidRoadSegments(roads).length} ruas jalan valid tersedia untuk analisis.`
                     : 'Data jaringan jalan belum tersedia.'}
@@ -2202,7 +2154,7 @@ const changeLayerOpacity = (layer, value) => {
             {activeAnalysis === 'penggunaan' && (
               <p className="spatial-road-status">
                 {landuseLoading
-                  ? 'Memuat data penggunaan lahan dari GeoServer...'
+                  ? 'Memuat data penggunaan lahan dari LANDWISE API...'
                   : landuse
                     ? `${landuse.features.length} poligon penggunaan lahan tersedia.`
                     : 'Data penggunaan lahan belum tersedia.'}
@@ -2214,7 +2166,7 @@ const changeLayerOpacity = (layer, value) => {
             {activeAnalysis === 'fasilitas' && (
               <p className="spatial-road-status">
                 {facilityLoading
-                  ? 'Memuat data Toponimi dari GeoServer...'
+                  ? 'Memuat data Toponimi dari LANDWISE API...'
                   : toponimi
                     ? `${getValidFacilityFeatures(toponimi).length} titik toponimi berhasil dimuat dan ditampilkan.`
                     : 'Data Toponimi belum tersedia.'}
@@ -2448,7 +2400,7 @@ const changeLayerOpacity = (layer, value) => {
 
           <p>
             Luas dan keliling dihitung dari geometri persil
-            yang diperoleh melalui GeoServer. Hasil perhitungan
+            yang diperoleh melalui LANDWISE API. Hasil perhitungan
             geometris dapat berbeda dari luas yang tercatat
             pada dokumen pertanahan.
 

@@ -631,3 +631,103 @@ def get_map_persil(
             status_code=500,
             detail="Gagal mengambil data persil."
         )
+
+
+from fastapi import Query
+
+# ==========================================
+# SPATIAL ANALYSIS - GEOJSON LAYERS
+# ==========================================
+
+@app.get("/map/jaringan-jalan")
+def get_jaringan_jalan():
+    query = text("""
+        SELECT jsonb_build_object(
+            'type', 'FeatureCollection',
+            'features', COALESCE(
+                jsonb_agg(
+                    jsonb_build_object(
+                        'type', 'Feature',
+                        'geometry', ST_AsGeoJSON(
+                            ST_Transform(geom, 4326)
+                        )::jsonb,
+                        'properties', jsonb_build_object(
+                            'id', id,
+                            'Fungsi_Jal', "Fungsi_Jal",
+                            'Nama', "Nama"
+                        )
+                    )
+                ),
+                '[]'::jsonb
+            )
+        ) AS geojson
+        FROM pertanahan.jaringan_jalan
+        WHERE geom IS NOT NULL
+    """)
+
+    with engine.connect() as conn:
+        return conn.execute(query).scalar()
+
+
+@app.get("/map/penggunaan-lahan")
+def get_penggunaan_lahan():
+    query = text("""
+        SELECT jsonb_build_object(
+            'type', 'FeatureCollection',
+            'features', COALESCE(
+                jsonb_agg(
+                    jsonb_build_object(
+                        'type', 'Feature',
+                        'geometry', ST_AsGeoJSON(
+                            ST_Transform(geom, 4326)
+                        )::jsonb,
+                        'properties', jsonb_build_object(
+                            'id', id,
+                            'Keterangan', "Keterangan"
+                        )
+                    )
+                ),
+                '[]'::jsonb
+            )
+        ) AS geojson
+        FROM pertanahan.penggunaan_lahan
+        WHERE geom IS NOT NULL
+    """)
+
+    with engine.connect() as conn:
+        return conn.execute(query).scalar()
+
+
+@app.get("/map/toponimi")
+def get_toponimi():
+    query = text("""
+        SELECT jsonb_build_object(
+            'type', 'FeatureCollection',
+            'features', COALESCE(
+                jsonb_agg(
+                    jsonb_build_object(
+                        'type', 'Feature',
+                        'geometry', ST_AsGeoJSON(
+                            ST_Transform(geom, 4326)
+                        )::jsonb,
+                        'properties', jsonb_build_object(
+                            'id', id,
+                            'KLASIFIKAS', "KLASIFIKAS",
+                            'JENIS_UTAM', "JENIS_UTAM",
+                            'JENIS', "JENIS",
+                            'KEGIATAN_O', "KEGIATAN_O",
+                            'PRASARANA', "PRASARANA",
+                            'PRA_KEGIAT', "PRA_KEGIAT",
+                            'NAMA_OBJEK', "NAMA_OBJEK"
+                        )
+                    )
+                ),
+                '[]'::jsonb
+            )
+        ) AS geojson
+        FROM pertanahan.toponimi
+        WHERE geom IS NOT NULL
+    """)
+
+    with engine.connect() as conn:
+        return conn.execute(query).scalar()
