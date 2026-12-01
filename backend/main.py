@@ -567,7 +567,8 @@ def get_map_persil(
                                 'letak_objek', "Letak_Obje",
                                 'luas_tanah', "Luas_Tanah",
                                 'penggunaan_tanah', "Peng_Tanah",
-                                'penggunaan_bangunan', "Peng_Bangu"
+                                'penggunaan_bangunan', "Peng_Bangu",
+                                'status_hak', "Status_Hak"
                             )
                         )
                     ),
