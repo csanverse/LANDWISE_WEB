@@ -3,85 +3,188 @@ import { useEffect, useState } from 'react'
 import './DataPertanahan.css'
 
 const API_URL = import.meta.env.VITE_API_URL || 'https://landwise-api.vercel.app';
+const CACHE_PREFIX = 'landwise_pertanahan_'
+const CACHE_DURATION = 5 * 60 * 1000 // 5 menit
+
+const getCache = key => {
+  try {
+    const cached = localStorage.getItem(key)
+    if (!cached) return null
+
+    const parsed = JSON.parse(cached)
+
+    if (Date.now() - parsed.timestamp > CACHE_DURATION) {
+      localStorage.removeItem(key)
+      return null
+    }
+
+    return parsed.data
+  } catch {
+    return null
+  }
+}
+
+const saveCache = (key, data) => {
+  try {
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        timestamp: Date.now(),
+        data
+      })
+    )
+  } catch (error) {
+    console.error('Gagal menyimpan cache:', error)
+  }
+}
 
 function DataPertanahan() {
-  const [data, setData] = useState([])
-  const [total, setTotal] = useState(0)
-  const [page, setPage] = useState(1)
-  const [totalPages, setTotalPages] = useState(1)
-  const [search, setSearch] = useState('')
-  const [penggunaan, setPenggunaan] = useState('')
-  const [status, setStatus] = useState('')
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
-  const [selected, setSelected] = useState(null)
+  const [data, setData] = useState(() =>
+  getCache(`${CACHE_PREFIX}page_${JSON.stringify({
+    search: '',
+    penggunaan: '',
+    status: '',
+    page: 1
+  })}`)?.data || []
+)
+summary
+const [total, setTotal] = useState(() =>
+  getCache(`${CACHE_PREFIX}page_${JSON.stringify({
+    search: '',
+    penggunaan: '',
+    status: '',
+    page: 1
+  })}`)?.total || 0
+)
 
-  const [summary, setSummary] = useState({
+const [page, setPage] = useState(1)
+const [totalPages, setTotalPages] = useState(1)
+const [search, setSearch] = useState('')
+const [penggunaan, setPenggunaan] = useState('')
+const [status, setStatus] = useState('')
+
+const [loading, setLoading] = useState(() => {
+  const cached = getCache(`${CACHE_PREFIX}page_${JSON.stringify({
+    search: '',
+    penggunaan: '',
+    status: '',
+    page: 1
+  })}`)
+  return !cached
+})
+
+const [error, setError] = useState('')
+const [selected, setSelected] = useState(null)
+
+  const [summary, setSummary] = useState(() =>
+  getCache(`${CACHE_PREFIX}summary`) || {
     total_bidang: 0,
     total_luas_ha: 0,
     total_objek_pajak: 0,
     status_hak: null
-  })
+  }
+)
 
   useEffect(() => {
-    fetch(`${API_URL}/dashboard/statistics`)
-      .then(response => {
-        if (!response.ok) throw new Error('Gagal mengambil statistik')
-        return response.json()
-      })
-      .then(result => {
-        if (result.status === 'success') {
-          setSummary(result.data)
-        }
-      })
-      .catch(error => console.error(error))
-  }, [])
+  const fetchSummary = async () => {
+    try {
+      const response = await fetch(
+        `${API_URL}/dashboard/statistics`
+      )
+
+      if (!response.ok) {
+        throw new Error('Gagal mengambil statistik')
+      }
+
+      const result = await response.json()
+
+      if (result.status === 'success') {
+        setSummary(result.data)
+        saveCache(`${CACHE_PREFIX}summary`, result.data)
+      }
+    } catch (error) {
+      console.error('Statistik pertanahan:', error)
+    }
+  }
+
+  fetchSummary()
+}, [])
 
   useEffect(() => {
-    const controller = new AbortController()
+  const controller = new AbortController()
 
-    const fetchData = async () => {
-      try {
-        setLoading(true)
-        setError('')
+  const cacheKey = `${CACHE_PREFIX}page_${JSON.stringify({
+    search,
+    penggunaan,
+    status,
+    page
+  })}`
 
-        const params = new URLSearchParams({
-          q: search,
-          penggunaan,
-          status,
-          page: String(page),
-          page_size: '10'
-        })
+  const cached = getCache(cacheKey)
 
-        const response = await fetch(
-          `${API_URL}/land-data?${params.toString()}`,
-          { signal: controller.signal }
-        )
+  if (cached) {
+    setData(cached.data || [])
+    setTotal(cached.total || 0)
+    setTotalPages(Math.max(cached.total_pages || 1, 1))
+  }
 
-        if (!response.ok) throw new Error('Gagal mengambil data')
+  const fetchData = async () => {
+    try {
+      setLoading(!cached)
+      setError('')
 
-        const result = await response.json()
+      const params = new URLSearchParams({
+        q: search,
+        penggunaan,
+        status,
+        page: String(page),
+        page_size: '10'
+      })
 
-        if (result.status !== 'success') {
-          throw new Error(result.message || 'Gagal mengambil data')
-        }
+      const response = await fetch(
+        `${API_URL}/land-data?${params.toString()}`,
+        { signal: controller.signal }
+      )
 
-        setData(result.data)
-        setTotal(result.total)
-        setTotalPages(Math.max(result.total_pages, 1))
-      } catch (error) {
-        if (error.name !== 'AbortError') {
-          console.error(error)
+      if (!response.ok) {
+        throw new Error('Gagal mengambil data')
+      }
+
+      const result = await response.json()
+
+      if (result.status !== 'success') {
+        throw new Error(result.message || 'Gagal mengambil data')
+      }
+
+      setData(result.data)
+      setTotal(result.total)
+      setTotalPages(Math.max(result.total_pages, 1))
+
+      saveCache(cacheKey, {
+        data: result.data,
+        total: result.total,
+        total_pages: result.total_pages
+      })
+
+    } catch (error) {
+      if (error.name !== 'AbortError') {
+        console.error(error)
+
+        if (!cached) {
           setError('Data pertanahan gagal dimuat. Periksa koneksi API.')
         }
-      } finally {
-        if (!controller.signal.aborted) setLoading(false)
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setLoading(false)
       }
     }
+  }
 
-    fetchData()
-    return () => controller.abort()
-  }, [search, penggunaan, status, page])
+  fetchData()
+
+  return () => controller.abort()
+}, [search, penggunaan, status, page])
 
   const formatNumber = value =>
     new Intl.NumberFormat('id-ID', {
