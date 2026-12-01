@@ -3,26 +3,73 @@ import { useEffect, useState } from 'react'
 import './DataPerpajakan.css'
 
 const API_URL = import.meta.env.VITE_API_URL || 'https://landwise-api.vercel.app';
+const CACHE_PREFIX = 'landwise_perpajakan_'
+const CACHE_DURATION = 5 * 60 * 1000 // 5 menit
+
+const getCache = key => {
+  try {
+    const cached = localStorage.getItem(key)
+    if (!cached) return null
+
+    const parsed = JSON.parse(cached)
+
+    if (Date.now() - parsed.timestamp > CACHE_DURATION) {
+      localStorage.removeItem(key)
+      return null
+    }
+
+    return parsed.data
+  } catch {
+    return null
+  }
+}
+
+const saveCache = (key, data) => {
+  try {
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        timestamp: Date.now(),
+        data
+      })
+    )
+  } catch (error) {
+    console.error('Gagal menyimpan cache:', error)
+  }
+}
+
+const getTaxCacheKey = (search, status, page) =>
+  `${CACHE_PREFIX}page_${JSON.stringify({
+    search,
+    status,
+    page
+  })}`
 
 function DataPerpajakan() {
-  const [data, setData] = useState([])
-  const [total, setTotal] = useState(0)
-  const [page, setPage] = useState(1)
-  const [totalPages, setTotalPages] = useState(1)
-  const [search, setSearch] = useState('')
-  const [status, setStatus] = useState('')
-  const [loading, setLoading] = useState(true)
-  const [refreshing, setRefreshing] = useState(false)
-  const [error, setError] = useState('')
-  const [selected, setSelected] = useState(null)
+  const initialCache = getCache(getTaxCacheKey('', '', 1))
 
-  const [summary, setSummary] = useState({
+const [data, setData] = useState(initialCache?.data || [])
+const [total, setTotal] = useState(initialCache?.total || 0)
+const [page, setPage] = useState(1)
+const [totalPages, setTotalPages] = useState(
+  Math.max(initialCache?.total_pages || 1, 1)
+)
+const [search, setSearch] = useState('')
+const [status, setStatus] = useState('')
+const [loading, setLoading] = useState(!initialCache)
+const [refreshing, setRefreshing] = useState(false)
+const [error, setError] = useState('')
+const [selected, setSelected] = useState(null)
+
+const [summary, setSummary] = useState(
+  initialCache?.summary || {
     total_objek_pajak: 0,
     objek_lunas: 0,
     objek_belum_bayar: 0,
     total_njop: 0,
     total_pbb_terutang: 0
-  })
+  }
+)
 
   const formatNumber = value =>
     new Intl.NumberFormat('id-ID', {
@@ -36,14 +83,25 @@ function DataPerpajakan() {
       maximumFractionDigits: 0
     }).format(Number(value) || 0)
 
-  const fetchData = async (showRefresh = false) => {
-    try {
-      if (showRefresh) {
-        setRefreshing(true)
-      } else {
-        setLoading(true)
-      }
+  useEffect(() => {
+  const controller = new AbortController()
 
+  const cacheKey = getTaxCacheKey(search, status, page)
+  const cached = getCache(cacheKey)
+
+  if (cached) {
+    setData(cached.data || [])
+    setTotal(cached.total || 0)
+    setTotalPages(Math.max(cached.total_pages || 1, 1))
+
+    if (cached.summary) {
+      setSummary(cached.summary)
+    }
+  }
+
+  const fetchData = async () => {
+    try {
+      setLoading(!cached)
       setError('')
 
       const params = new URLSearchParams({
@@ -54,7 +112,8 @@ function DataPerpajakan() {
       })
 
       const response = await fetch(
-        `${API_URL}/tax-data?${params.toString()}`
+        `${API_URL}/tax-data?${params.toString()}`,
+        { signal: controller.signal }
       )
 
       if (!response.ok) {
@@ -64,34 +123,53 @@ function DataPerpajakan() {
       const result = await response.json()
 
       if (result.status !== 'success') {
-        throw new Error(result.message || 'Gagal mengambil data')
+        throw new Error(
+          result.message || 'Gagal mengambil data'
+        )
       }
 
-      setData(result.data || [])
-      setTotal(result.total || 0)
-      setTotalPages(Math.max(result.total_pages || 1, 1))
-      setSummary(result.summary || {
-        total_objek_pajak: 0,
-        objek_lunas: 0,
-        objek_belum_bayar: 0,
-        total_njop: 0,
-        total_pbb_terutang: 0
-      })
+      const newData = {
+        data: result.data || [],
+        total: result.total || 0,
+        total_pages: result.total_pages || 1,
+        summary: result.summary || {
+          total_objek_pajak: 0,
+          objek_lunas: 0,
+          objek_belum_bayar: 0,
+          total_njop: 0,
+          total_pbb_terutang: 0
+        }
+      }
+
+      setData(newData.data)
+      setTotal(newData.total)
+      setTotalPages(Math.max(newData.total_pages, 1))
+      setSummary(newData.summary)
+
+      saveCache(cacheKey, newData)
 
     } catch (error) {
-      console.error(error)
-      setError(
-        'Data perpajakan gagal dimuat. Periksa koneksi API.'
-      )
+      if (error.name !== 'AbortError') {
+        console.error('Data perpajakan:', error)
+
+        if (!cached) {
+          setError(
+            'Data perpajakan gagal dimuat. Periksa koneksi API.'
+          )
+        }
+      }
     } finally {
-      setLoading(false)
-      setRefreshing(false)
+      if (!controller.signal.aborted) {
+        setLoading(false)
+        setRefreshing(false)
+      }
     }
   }
 
-  useEffect(() => {
-    fetchData()
-  }, [search, status, page])
+  fetchData()
+
+  return () => controller.abort()
+}, [search, status, page])
 
   const resetFilter = () => {
     setSearch('')
