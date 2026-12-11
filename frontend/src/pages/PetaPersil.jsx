@@ -860,7 +860,7 @@ function MapMeasurement() {
   const downloadDigitizedPolygons = async format => {
     if (digitasiDownloading) return
     if (isGuest) {
-      alert('Fitur unduhan hanya tersedia untuk akun yang terdaftar. Silakan daftar untuk menggunakan fitur ini.')
+      alert('Fitur unduhan hanya tersedia untuk akun Masyarakat. Silakan login menggunakan akun Masyarakat.')
       return
     }
 
