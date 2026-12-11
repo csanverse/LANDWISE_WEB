@@ -188,6 +188,61 @@ function analyzeParcelGeometry(feature) {
 const normalizeKey = key =>
   String(key ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
 
+
+/* =================================
+   QUERY FILTER PERSIL
+================================= */
+const getParcelAttribute = (properties = {}, aliases = []) => {
+  const entries = Object.entries(properties || {})
+  for (const alias of aliases) {
+    const match = entries.find(([key, value]) =>
+      normalizeKey(key) === normalizeKey(alias) &&
+      value !== null && value !== undefined && String(value).trim() !== ''
+    )
+    if (match) return match[1]
+  }
+  return ''
+}
+
+const parseAreaValue = value => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  let text = String(value ?? '').trim().replace(/[^0-9.,-]/g, '')
+  if (!text) return null
+  if (text.includes('.') && text.includes(',')) {
+    text = text.replace(/\./g, '').replace(',', '.')
+  } else if (text.includes(',')) {
+    text = text.replace(',', '.')
+  }
+  const number = Number(text)
+  return Number.isFinite(number) ? number : null
+}
+
+const getParcelArea = properties => parseAreaValue(
+  getParcelAttribute(properties, ['luas_tanah', 'luas_tan', 'luas', 'area'])
+)
+
+const getParcelStatusHak = properties => String(
+  getParcelAttribute(properties, ['status_hak', 'status_sub', 'status_hak_tanah'])
+).trim()
+
+const getParcelLandUse = properties => String(
+  getParcelAttribute(properties, ['penggunaan_tanah', 'peng_tanah', 'penggunaan_lahan', 'penggunaan'])
+).trim()
+
+const getUniqueParcelValues = (collection, getter) => [...new Set(
+  (collection?.features || []).map(feature => getter(feature.properties || '')).filter(Boolean)
+)].sort((a, b) => String(a).localeCompare(String(b), 'id'))
+
+const parcelMatchesQuery = (properties, query) => {
+  if (!query?.active) return true
+  const area = getParcelArea(properties)
+  if (query.minArea !== '' && (area === null || area < Number(query.minArea))) return false
+  if (query.maxArea !== '' && (area === null || area > Number(query.maxArea))) return false
+  if (query.statusHak && getParcelStatusHak(properties).toLowerCase() !== query.statusHak.toLowerCase()) return false
+  if (query.landUse && getParcelLandUse(properties).toLowerCase() !== query.landUse.toLowerCase()) return false
+  return true
+}
+
 const isEmptyValue = value =>
   value === null || value === undefined || String(value).trim() === ''
 
@@ -607,6 +662,8 @@ function CoordinateTracker({ setCoordinates }) {
 
 function MapMeasurement() {
   const map = useMap()
+  const { isGuest } = useAuth()
+  const [digitasiDownloading, setDigitasiDownloading] = useState(false)
 
   const [isOpen, setIsOpen] = useState(false)
   const [measurement, setMeasurement] = useState(null)
@@ -634,9 +691,22 @@ function MapMeasurement() {
 
     const handleCreate = event => {
       const layer = event.layer
-      drawnLayers.current.push(layer)
-
       const feature = layer.toGeoJSON()
+      const isPolygonFeature = ['Polygon', 'MultiPolygon'].includes(feature?.geometry?.type)
+      const currentPolygonCount = drawnLayers.current.filter(existing => {
+        const geometryType = existing.toGeoJSON()?.geometry?.type
+        return geometryType === 'Polygon' || geometryType === 'MultiPolygon'
+      }).length
+
+      if (isPolygonFeature && currentPolygonCount >= 5) {
+        map.removeLayer(layer)
+        alert('Maksimal 5 hasil digitasi polygon. Hapus/reset hasil sebelumnya sebelum menggambar polygon baru.')
+        map.pm.disableDraw()
+        setActiveTool('')
+        return
+      }
+
+      drawnLayers.current.push(layer)
 
       try {
         if (feature.geometry.type === 'LineString') {
@@ -739,6 +809,411 @@ function MapMeasurement() {
     })
   }
 
+  const getDigitizedPolygons = () => drawnLayers.current
+    .map(layer => layer.toGeoJSON())
+    .filter(feature => ['Polygon', 'MultiPolygon'].includes(feature?.geometry?.type))
+
+  const xmlEscape = value => String(value ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+
+  const ringToKml = ring => ring
+    .map(([lng, lat, altitude = 0]) => `${lng},${lat},${altitude || 0}`)
+    .join(' ')
+
+  const polygonGeometryToKml = geometry => {
+    const polygons = geometry.type === 'Polygon'
+      ? [geometry.coordinates]
+      : geometry.coordinates
+    const polygonElements = polygons.map(rings => {
+      const outer = rings[0] || []
+      const inner = rings.slice(1)
+      return `<Polygon><outerBoundaryIs><LinearRing><coordinates>${ringToKml(outer)}</coordinates></LinearRing></outerBoundaryIs>${inner.map(ring => `<innerBoundaryIs><LinearRing><coordinates>${ringToKml(ring)}</coordinates></LinearRing></innerBoundaryIs>`).join('')}</Polygon>`
+    }).join('')
+
+    return polygons.length > 1
+      ? `<MultiGeometry>${polygonElements}</MultiGeometry>`
+      : polygonElements
+  }
+
+  const consumeDigitasiQuota = async (format, featureCount) => {
+    const firebaseUser = auth.currentUser
+    if (!firebaseUser) throw new Error('Sesi login tidak ditemukan. Silakan login kembali.')
+    const token = await firebaseUser.getIdToken()
+    const response = await fetch(`${API_URL}/downloads/consume`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({ format, feature_count: featureCount })
+    })
+    const result = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      if (response.status === 404) throw new Error('Endpoint kuota unduhan belum tersedia. Deploy backend LANDWISE terbaru terlebih dahulu.')
+      throw new Error(result.detail || result.message || 'Kuota unduhan tidak dapat diverifikasi.')
+    }
+    return result
+  }
+
+  const downloadDigitizedPolygons = async format => {
+    if (digitasiDownloading) return
+    if (isGuest) {
+      alert('Fitur unduhan hanya tersedia untuk akun Masyarakat. Silakan login menggunakan akun Masyarakat.')
+      return
+    }
+
+    const features = getDigitizedPolygons()
+    if (!features.length) {
+      alert('Belum ada hasil gambar polygon. Gambar polygon terlebih dahulu.')
+      return
+    }
+    if (features.length > 5) {
+      alert(`Maksimal 5 polygon dalam satu unduhan. Saat ini terdapat ${features.length} polygon.`)
+      return
+    }
+
+    if (!['kml', 'pdf'].includes(format)) {
+      alert('Format unduhan tidak dikenali. Pilih KML atau PDF.')
+      return
+    }
+
+    setDigitasiDownloading(true)
+    let objectUrl = null
+
+    try {
+      let blob
+      let filename
+      const dateLabel = new Date().toISOString().slice(0, 10)
+
+      if (format === 'kml') {
+        const placemarks = features.map((feature, index) => {
+          const area = turf.area(feature)
+          return `<Placemark><name>Digitasi Polygon ${index + 1}</name><description>Luas: ${formatArea(area)}</description><Style><LineStyle><color>ff358ad1</color><width>2</width></LineStyle><PolyStyle><color>5535ad8a</color></PolyStyle></Style>${polygonGeometryToKml(feature.geometry)}</Placemark>`
+        }).join('')
+
+        const kml = `<?xml version="1.0" encoding="UTF-8"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>Hasil Digitasi LANDWISE</name>${placemarks}</Document></kml>`
+        blob = new Blob([kml], {
+          type: 'application/vnd.google-earth.kml+xml;charset=utf-8'
+        })
+        filename = `LANDWISE_Digitasi_Polygon_${dateLabel}.kml`
+      } else {
+        const pdf = new jsPDF({
+          orientation: 'portrait',
+          unit: 'mm',
+          format: 'a4'
+        })
+
+        const pageWidth = pdf.internal.pageSize.getWidth()
+        const pageHeight = pdf.internal.pageSize.getHeight()
+        const margin = 16
+        const contentWidth = pageWidth - margin * 2
+        const footerY = pageHeight - 9
+        const reportDate = new Date().toLocaleString('id-ID', {
+          dateStyle: 'long',
+          timeStyle: 'short'
+        })
+
+        const addSectionTitle = (title, y) => {
+          pdf.setFont('helvetica', 'bold')
+          pdf.setFontSize(10)
+          pdf.setTextColor(23, 79, 61)
+          pdf.text(title, margin, y)
+          pdf.setTextColor(0, 0, 0)
+          pdf.setDrawColor(205, 215, 208)
+          pdf.line(margin, y + 2, pageWidth - margin, y + 2)
+          return y + 8
+        }
+
+        const addInfoRow = (label, value, y) => {
+          const labelWidth = contentWidth * 0.34
+          const valueWidth = contentWidth - labelWidth - 3
+          const valueLines = pdf.splitTextToSize(
+            String(value ?? '-'),
+            valueWidth
+          )
+          const rowHeight = Math.max(5, valueLines.length * 4.5) + 3
+
+          pdf.setFont('helvetica', 'bold')
+          pdf.setFontSize(8)
+          pdf.text(String(label), margin, y)
+
+          pdf.setFont('helvetica', 'normal')
+          pdf.setFontSize(8)
+          pdf.text(valueLines, margin + labelWidth, y)
+
+          pdf.setDrawColor(225, 230, 226)
+          pdf.line(margin, y + rowHeight - 2, pageWidth - margin, y + rowHeight - 2)
+          return y + rowHeight
+        }
+
+        const getPolygonParts = geometry => {
+          if (geometry.type === 'Polygon') return [geometry.coordinates]
+          if (geometry.type === 'MultiPolygon') return geometry.coordinates
+          return []
+        }
+
+        for (const [index, feature] of features.entries()) {
+          if (index > 0) pdf.addPage()
+
+          const areaM2 = turf.area(feature)
+          const perimeterKm = turf.length(
+            turf.polygonToLine(feature),
+            { units: 'kilometers' }
+          )
+          const centroid = turf.centroid(feature).geometry.coordinates
+          const longitude = Number(centroid[0])
+          const latitude = Number(centroid[1])
+          const polygonParts = getPolygonParts(feature.geometry)
+          const vertexCount = polygonParts.reduce(
+            (total, polygon) => total + polygon.reduce(
+              (ringTotal, ring) => ringTotal + Math.max(0, ring.length - 1),
+              0
+            ),
+            0
+          )
+          const ringCount = polygonParts.reduce(
+            (total, polygon) => total + polygon.length,
+            0
+          )
+
+          // ---------- HALAMAN INFORMASI DAN PETA ----------
+          let y = 19
+
+          pdf.setFont('helvetica', 'bold')
+          pdf.setFontSize(15)
+          pdf.setTextColor(28, 54, 43)
+          pdf.text('INFORMASI HASIL DIGITASI POLYGON', margin, y)
+          pdf.setTextColor(0, 0, 0)
+
+          y += 7
+          pdf.setFont('helvetica', 'normal')
+          pdf.setFontSize(8)
+          pdf.setTextColor(100, 100, 100)
+          pdf.text(`Tanggal unduh: ${reportDate}`, margin, y)
+          pdf.setTextColor(0, 0, 0)
+
+          y += 7
+          pdf.setDrawColor(190, 200, 193)
+          pdf.line(margin, y, pageWidth - margin, y)
+          y += 8
+
+          y = addSectionTitle('Peta Lokasi Digitasi', y)
+
+          let mapImage = null
+          try {
+            mapImage = await renderParcelMapImage(feature.geometry, 'osm')
+          } catch (mapError) {
+            console.error('Pembuatan peta digitasi PDF:', mapError)
+          }
+
+          if (mapImage?.dataUrl) {
+            const mapHeight = Math.min(contentWidth * mapImage.ratio, 105)
+            const mapWidth = mapHeight / mapImage.ratio
+            const mapX = margin + (contentWidth - mapWidth) / 2
+
+            pdf.addImage(
+              mapImage.dataUrl,
+              'JPEG',
+              mapX,
+              y,
+              mapWidth,
+              mapHeight
+            )
+            pdf.setDrawColor(205, 210, 205)
+            pdf.rect(mapX, y, mapWidth, mapHeight)
+            y += mapHeight + 4
+
+            pdf.setFont('helvetica', 'italic')
+            pdf.setFontSize(7)
+            pdf.setTextColor(105, 105, 105)
+            pdf.text(
+              mapImage.hasBasemap
+                ? 'Polygon berwarna oranye menunjukkan hasil digitasi.'
+                : 'Basemap tidak berhasil dimuat; polygon tetap ditampilkan pada peta.',
+              margin,
+              y
+            )
+            pdf.setTextColor(0, 0, 0)
+            y += 7
+          } else {
+            pdf.setFont('helvetica', 'italic')
+            pdf.setFontSize(8)
+            pdf.setTextColor(150, 90, 40)
+            pdf.text(
+              'Peta lokasi tidak dapat dibuat, tetapi informasi geometri tetap disertakan.',
+              margin,
+              y
+            )
+            pdf.setTextColor(0, 0, 0)
+            y += 10
+          }
+
+          y = addSectionTitle('Koordinat dan Informasi Geometri', y)
+          y = addInfoRow('Nomor polygon', `${index + 1} dari ${features.length}`, y)
+          y = addInfoRow('Tipe geometri', feature.geometry.type, y)
+          y = addInfoRow('Titik pusat (lat, long)', `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`, y)
+          y = addInfoRow('Format DMS', `${toDMS(latitude, 'LU', 'LS')}  ${toDMS(longitude, 'BT', 'BB')}`, y)
+          y = addInfoRow('Lintang (Latitude)', latitude.toFixed(7), y)
+          y = addInfoRow('Bujur (Longitude)', longitude.toFixed(7), y)
+          y = addInfoRow('Sistem koordinat', 'WGS 84 (EPSG:4326)', y)
+          y = addInfoRow('Luas hasil digitasi', formatArea(areaM2), y)
+          y = addInfoRow('Keliling polygon', `${(perimeterKm * 1000).toFixed(2)} meter`, y)
+          y = addInfoRow('Jumlah titik sudut', vertexCount.toLocaleString('id-ID'), y)
+          y = addInfoRow('Jumlah cincin geometri', ringCount.toLocaleString('id-ID'), y)
+
+          if (y < footerY - 5) {
+            pdf.setFont('helvetica', 'normal')
+            pdf.setFontSize(8)
+            pdf.setTextColor(23, 107, 80)
+            pdf.textWithLink('Buka titik pusat di Google Maps', margin, y + 2, {
+              url: `https://www.google.com/maps?q=${latitude},${longitude}`
+            })
+            pdf.setTextColor(0, 0, 0)
+          }
+
+          // ---------- HALAMAN KOORDINAT ----------
+          pdf.addPage()
+          y = 20
+
+          pdf.setFont('helvetica', 'bold')
+          pdf.setFontSize(14)
+          pdf.setTextColor(28, 54, 43)
+          pdf.text('ATRIBUT HASIL DIGITASI POLYGON', margin, y)
+          pdf.setTextColor(0, 0, 0)
+
+          y += 7
+          pdf.setFont('helvetica', 'normal')
+          pdf.setFontSize(8)
+          pdf.text(`Polygon ${index + 1} dari ${features.length}`, margin, y)
+          y += 8
+
+          y = addSectionTitle('Daftar Koordinat Batas Polygon', y)
+
+          const addCoordinateHeader = () => {
+            pdf.setFillColor(235, 241, 236)
+            pdf.rect(margin, y - 4, contentWidth, 7, 'F')
+            pdf.setFont('helvetica', 'bold')
+            pdf.setFontSize(8)
+            pdf.text('No.', margin + 2, y)
+            pdf.text('Cincin / Bagian', margin + 16, y)
+            pdf.text('Longitude', margin + 70, y)
+            pdf.text('Latitude', margin + 122, y)
+            y += 7
+          }
+
+          addCoordinateHeader()
+          let coordinateNumber = 0
+
+          const writeCoordinateRow = (ringLabel, coordinate) => {
+            if (y > footerY - 8) {
+              pdf.addPage()
+              y = 20
+              y = addSectionTitle('Daftar Koordinat Polygon (Lanjutan)', y)
+              addCoordinateHeader()
+            }
+
+            coordinateNumber += 1
+            const longitudeValue = Number(coordinate[0]).toFixed(7)
+            const latitudeValue = Number(coordinate[1]).toFixed(7)
+
+            pdf.setFont('helvetica', 'normal')
+            pdf.setFontSize(8)
+            pdf.text(String(coordinateNumber), margin + 2, y)
+            pdf.text(ringLabel, margin + 16, y)
+            pdf.text(longitudeValue, margin + 70, y)
+            pdf.text(latitudeValue, margin + 122, y)
+
+            pdf.setDrawColor(230, 233, 230)
+            pdf.line(margin, y + 2, pageWidth - margin, y + 2)
+            y += 7
+          }
+
+          polygonParts.forEach((polygon, polygonIndex) => {
+            polygon.forEach((ring, ringIndex) => {
+              const ringLabel = polygonParts.length > 1
+                ? `Bagian ${polygonIndex + 1} / Cincin ${ringIndex + 1}`
+                : `Cincin ${ringIndex + 1}`
+
+              ring.forEach(coordinate => {
+                writeCoordinateRow(ringLabel, coordinate)
+              })
+            })
+          })
+
+          if (coordinateNumber === 0) {
+            pdf.setFont('helvetica', 'normal')
+            pdf.setFontSize(8)
+            pdf.text('Koordinat tidak tersedia.', margin, y)
+          }
+        }
+
+        // Footer dan nomor halaman untuk seluruh halaman.
+        const totalPages = pdf.getNumberOfPages()
+        for (let page = 1; page <= totalPages; page += 1) {
+          pdf.setPage(page)
+          pdf.setFont('helvetica', 'normal')
+          pdf.setFontSize(7)
+          pdf.setTextColor(110, 110, 110)
+          pdf.text(
+            'LANDWISE - Land Information and Spatial Web System',
+            margin,
+            footerY
+          )
+          pdf.text(
+            `Halaman ${page} dari ${totalPages}`,
+            pageWidth - margin,
+            footerY,
+            { align: 'right' }
+          )
+          pdf.setTextColor(0, 0, 0)
+        }
+
+        blob = pdf.output('blob')
+        filename = `LANDWISE_Digitasi_Polygon_${dateLabel}.pdf`
+      }
+
+      if (!(blob instanceof Blob) || blob.size === 0) {
+        throw new Error('Berkas unduhan kosong atau gagal dibuat.')
+      }
+
+      // Verifikasi kuota sebelum memulai unduhan.
+      await consumeDigitasiQuota(
+        format === 'kml' ? 'digitasi-kml' : 'digitasi-pdf',
+        features.length
+      )
+
+      // Beri browser waktu untuk memulai unduhan sebelum URL dilepas.
+      objectUrl = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = objectUrl
+      anchor.download = filename
+      anchor.style.display = 'none'
+      document.body.appendChild(anchor)
+      anchor.click()
+      anchor.remove()
+
+      window.setTimeout(() => {
+        if (objectUrl) {
+          URL.revokeObjectURL(objectUrl)
+          objectUrl = null
+        }
+      }, 10000)
+    } catch (error) {
+      console.error('Unduh hasil digitasi:', error)
+
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl)
+        objectUrl = null
+      }
+
+      alert(error.message || 'Hasil digitasi gagal diunduh.')
+    } finally {
+      setDigitasiDownloading(false)
+    }
+  }
+
   const clearMeasurements = () => {
     map.pm?.disableDraw()
 
@@ -819,6 +1294,17 @@ function MapMeasurement() {
 
           {measurement.perimeter && (
             <small>Keliling: {measurement.perimeter}</small>
+          )}
+          {getDigitizedPolygons().length > 0 && (
+            <div className="digitasi-download-actions">
+              <small>{getDigitizedPolygons().length} polygon siap diunduh (maksimal 5)</small>
+              <button type="button" disabled={digitasiDownloading} onClick={() => downloadDigitizedPolygons('kml')}>
+                {digitasiDownloading ? 'Menyiapkan...' : '↓ Unduh KML Polygon'}
+              </button>
+              <button type="button" disabled={digitasiDownloading} onClick={() => downloadDigitizedPolygons('pdf')}>
+                {digitasiDownloading ? 'Menyiapkan...' : '↓ Unduh PDF Digitasi'}
+              </button>
+            </div>
           )}
         </div>
       )}
@@ -1788,7 +2274,8 @@ function PersilPopup({
   searchResultFeature,
   isVisible,
   restricted = false,
-  opacity = 100
+  opacity = 100,
+  queryFilter = { active: false }
 }) {
   const map = useMap()
   const requestId = useRef(0)
@@ -1915,19 +2402,46 @@ function PersilPopup({
         key={`persil-features-${persilGeoJSON?.features?.length || 0}`}
         data={persilGeoJSON}
         style={feature => {
-          const statusHak =
-            feature?.properties?.status_hak ??
-            feature?.properties?.Status_Hak ??
-            feature?.properties?.STATUS_HAK
-          const fillColor = getStatusHakColor(statusHak)
+          const fillColor = getStatusHakColor(getParcelStatusHak(feature?.properties || {}))
+          const matches = parcelMatchesQuery(feature?.properties || {}, queryFilter)
           return {
-            color: fillColor,
-            weight: 1,
-            fillColor,
-            fillOpacity: (opacity / 100) * 0.42
+            color: matches ? fillColor : '#9aa0a6',
+            weight: matches ? (queryFilter?.active ? 1.8 : 1) : 0.7,
+            opacity: matches ? 1 : 0.38,
+            fillColor: matches ? fillColor : '#aeb4bb',
+            fillOpacity: (opacity / 100) * (queryFilter?.active ? (matches ? 0.62 : 0.10) : 0.42)
           }
         }}
-        onEachFeature={handleParcelFeature}
+        onEachFeature={(feature, layer) => {
+          handleParcelFeature(feature, layer)
+          layer.on({
+            mouseover: () => {
+              if (!queryFilter?.active || !parcelMatchesQuery(feature?.properties || {}, queryFilter)) return
+              layer.setStyle({
+                color: '#ffffff',
+                weight: 4,
+                opacity: 1,
+                fillOpacity: Math.min(0.9, (opacity / 100) * 0.82)
+              })
+              layer.bringToFront?.()
+            },
+            mouseout: () => {
+              layer.setStyle({
+                color: parcelMatchesQuery(feature?.properties || {}, queryFilter)
+                  ? getStatusHakColor(getParcelStatusHak(feature?.properties || {}))
+                  : '#9aa0a6',
+                weight: parcelMatchesQuery(feature?.properties || {}, queryFilter)
+                  ? (queryFilter?.active ? 1.8 : 1) : 0.7,
+                opacity: parcelMatchesQuery(feature?.properties || {}, queryFilter) ? 1 : 0.38,
+                fillColor: parcelMatchesQuery(feature?.properties || {}, queryFilter)
+                  ? getStatusHakColor(getParcelStatusHak(feature?.properties || {})) : '#aeb4bb',
+                fillOpacity: (opacity / 100) * (queryFilter?.active
+                  ? (parcelMatchesQuery(feature?.properties || {}, queryFilter) ? 0.62 : 0.10)
+                  : 0.42)
+              })
+            }
+          })
+        }}
       />
       {popupPosition && properties && (
         <>
@@ -2771,6 +3285,71 @@ function ParcelAnalysisPanel({ analysis, selectedParcel }) {
 
 
 /* =================================
+   PANEL QUERY FILTER PERSIL
+================================= */
+function ParcelQueryFilter({ data, draft, setDraft, onApply, onReset, resultCount, isActive, isOpen, setIsOpen }) {
+  const statusOptions = getUniqueParcelValues(data, getParcelStatusHak)
+  const landUseOptions = getUniqueParcelValues(data, getParcelLandUse)
+
+  return (
+    <div className="parcel-query-wrapper">
+      <button
+        type="button"
+        className={`parcel-toolbar-button parcel-query-trigger ${isActive ? 'active' : ''}`}
+        onClick={() => setIsOpen(value => !value)}
+        aria-expanded={isOpen}
+      >
+        <span>⌕</span> Query Filter {isActive ? '●' : ''}
+      </button>
+
+      {isOpen && (
+        <div className="parcel-query-panel" onClick={event => event.stopPropagation()}>
+          <div className="parcel-query-heading">
+            <div>
+              <strong>Filter Query Persil</strong>
+              <small>Pilih satu atau beberapa kriteria</small>
+            </div>
+            <button type="button" className="parcel-query-close" onClick={() => setIsOpen(false)} aria-label="Tutup">×</button>
+          </div>
+
+          <div className="parcel-query-field">
+            <label htmlFor="query-min-area">Rentang Luas Tanah (m²)</label>
+            <div className="parcel-query-area">
+              <input id="query-min-area" type="number" min="0" placeholder="Minimum" value={draft.minArea} onChange={event => setDraft(prev => ({ ...prev, minArea: event.target.value }))} />
+              <span>–</span>
+              <input type="number" min="0" placeholder="Maksimum" value={draft.maxArea} onChange={event => setDraft(prev => ({ ...prev, maxArea: event.target.value }))} />
+            </div>
+          </div>
+
+          <div className="parcel-query-field">
+            <label htmlFor="query-status-hak">Status Hak</label>
+            <select id="query-status-hak" value={draft.statusHak} onChange={event => setDraft(prev => ({ ...prev, statusHak: event.target.value }))}>
+              <option value="">Semua status hak</option>
+              {statusOptions.map(value => <option key={value} value={value}>{value}</option>)}
+            </select>
+          </div>
+
+          <div className="parcel-query-field">
+            <label htmlFor="query-land-use">Penggunaan Tanah</label>
+            <select id="query-land-use" value={draft.landUse} onChange={event => setDraft(prev => ({ ...prev, landUse: event.target.value }))}>
+              <option value="">Semua penggunaan tanah</option>
+              {landUseOptions.map(value => <option key={value} value={value}>{value}</option>)}
+            </select>
+          </div>
+
+          <div className="parcel-query-actions">
+            <button type="button" className="parcel-query-apply" onClick={onApply}>Terapkan Filter</button>
+            <button type="button" className="parcel-query-reset" onClick={onReset}>Reset</button>
+          </div>
+          {isActive && <div className="parcel-query-result">{resultCount.toLocaleString('id-ID')} persil sesuai kriteria. Persil lainnya tetap terlihat redup.</div>}
+        </div>
+      )}
+    </div>
+  )
+}
+
+
+/* =================================
    MAIN PAGE
 ================================= */
 
@@ -2783,6 +3362,10 @@ function PetaPersil() {
 
   const [showLegend, setShowLegend] = useState(true)
   const [showLayerPanel, setShowLayerPanel] = useState(false)
+  const [showQueryPanel, setShowQueryPanel] = useState(false)
+  const emptyParcelQuery = { minArea: '', maxArea: '', statusHak: '', landUse: '' }
+  const [queryDraft, setQueryDraft] = useState(emptyParcelQuery)
+  const [queryFilter, setQueryFilter] = useState({ ...emptyParcelQuery, active: false })
 
   const [basemap, setBasemap] = useState('osm')
   const [coordinates, setCoordinates] = useState(null)
@@ -2886,6 +3469,29 @@ function PetaPersil() {
     toponim: buildClassColorMap('toponim', spatialGeoJSON.toponim)
   }), [spatialGeoJSON])
 
+  const filteredParcelCount = useMemo(() => {
+    if (!persilGeoJSON?.features) return 0
+    return persilGeoJSON.features.filter(feature => parcelMatchesQuery(feature.properties || {}, queryFilter)).length
+  }, [persilGeoJSON, queryFilter])
+
+  const applyParcelQuery = () => {
+    const hasCriteria = Boolean(
+      queryDraft.minArea !== '' || queryDraft.maxArea !== '' ||
+      queryDraft.statusHak || queryDraft.landUse
+    )
+    if (queryDraft.minArea !== '' && queryDraft.maxArea !== '' && Number(queryDraft.minArea) > Number(queryDraft.maxArea)) {
+      alert('Luas minimum tidak boleh lebih besar dari luas maksimum.')
+      return
+    }
+    setQueryFilter({ ...queryDraft, active: hasCriteria })
+    setShowQueryPanel(false)
+  }
+
+  const resetParcelQuery = () => {
+    setQueryDraft({ ...emptyParcelQuery })
+    setQueryFilter({ ...emptyParcelQuery, active: false })
+  }
+
   const basemaps = {
     osm: {
       name: 'OpenStreetMap',
@@ -2970,6 +3576,9 @@ function PetaPersil() {
     setBasemap('osm')
     setShowLegend(true)
     setShowLayerPanel(false)
+    setShowQueryPanel(false)
+    setQueryDraft({ ...emptyParcelQuery })
+    setQueryFilter({ ...emptyParcelQuery, active: false })
 
     setCoordinates(null)
     setLocationMessage('')
@@ -3010,6 +3619,57 @@ function PetaPersil() {
 
   return (
     <div className="parcel-page">
+      <style>{`
+        
+        /* Query Filter ditempatkan kembali di atas tombol Kelola Layer */
+        .parcel-query-wrapper {
+          position: absolute;
+          top: 46px;
+          left: 0;
+          z-index: 900;
+        }
+
+        /* Beri ruang untuk Query Filter agar tidak tertutup Kelola Layer */
+        .parcel-map-container .parcel-layer-toggle {
+          top: 112px !important;
+          z-index: 850 !important;
+        }
+
+        /* Panah utara diturunkan agar tidak tertutup tombol Kelola Layer */
+        .parcel-map-container .parcel-north-arrow {
+          top: 160px !important;
+          z-index: 400 !important;
+        }
+
+        .parcel-map-container .parcel-layer-panel {
+          top: 160px !important;
+          z-index: 880 !important;
+        }
+
+        .parcel-query-trigger.active { border-color: #28784f; color: #176b50; background: #edf7f0; }
+        .parcel-query-panel { position: absolute; top: calc(100% + 9px); left: 0; z-index: 1200; width: min(330px, calc(100vw - 32px)); padding: 16px; border: 1px solid #dce5df; border-radius: 12px; background: #fff; box-shadow: 0 12px 34px rgba(20, 45, 32, .20); color: #24352b; }
+        .parcel-query-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
+        .parcel-query-heading strong { display: block; font-size: 14px; }
+        .parcel-query-heading small { display: block; margin-top: 3px; color: #718078; font-size: 11px; }
+        .parcel-query-close { border: 0; background: transparent; color: #64746b; font-size: 22px; cursor: pointer; line-height: 1; }
+        .parcel-query-field { display: grid; gap: 6px; margin-bottom: 12px; }
+        .parcel-query-field label { color: #42544a; font-size: 11px; font-weight: 700; }
+        .parcel-query-field input, .parcel-query-field select { box-sizing: border-box; width: 100%; min-width: 0; height: 36px; padding: 0 9px; border: 1px solid #d8e0db; border-radius: 7px; background: #fff; color: #26382e; font-size: 12px; }
+        .parcel-query-area { display: flex; align-items: center; gap: 7px; }
+        .parcel-query-area span { color: #849188; }
+        .parcel-query-actions { display: flex; gap: 8px; margin-top: 15px; }
+        .parcel-query-actions button { flex: 1; min-height: 36px; border-radius: 7px; font-size: 12px; font-weight: 700; cursor: pointer; }
+        .parcel-query-apply { border: 1px solid #176b50; background: #176b50; color: #fff; }
+        .parcel-query-reset { border: 1px solid #d8e0db; background: #fff; color: #526158; }
+        .parcel-query-result { margin-top: 11px; padding: 9px; border-radius: 7px; background: #f0f7f2; color: #276345; font-size: 11px; line-height: 1.5; }
+        @media (max-width: 700px) {
+          .parcel-query-wrapper { top: 46px; left: 0; }
+          .parcel-map-container .parcel-layer-toggle { top: 112px !important; }
+          .parcel-map-container .parcel-north-arrow { top: 160px !important; }
+          .parcel-map-container .parcel-layer-panel { top: 160px !important; }
+          .parcel-query-panel { left: auto; right: 0; }
+        }
+      `}</style>
       <div className="parcel-map-container">
 
 
@@ -3113,6 +3773,7 @@ function PetaPersil() {
               layer => layer.id === 'persil'
             )}
             opacity={layers.find(layer => layer.id === 'persil')?.opacity ?? 100}
+            queryFilter={queryFilter}
           />
 
           <SpatialInfoPopup
@@ -3212,6 +3873,18 @@ function PetaPersil() {
             }
             onReset={() => setUploadedLayers([])}
             uploadCount={uploadedLayers.length}
+          />
+
+          <ParcelQueryFilter
+            data={persilGeoJSON}
+            draft={queryDraft}
+            setDraft={setQueryDraft}
+            onApply={applyParcelQuery}
+            onReset={resetParcelQuery}
+            resultCount={filteredParcelCount}
+            isActive={queryFilter.active}
+            isOpen={showQueryPanel}
+            setIsOpen={setShowQueryPanel}
           />
 
           <button

@@ -39,6 +39,8 @@ app = FastAPI(
 )
 
 from fastapi import Header, HTTPException
+from pydantic import BaseModel, Field
+from datetime import datetime, timezone, timedelta
 
 def verify_firebase_token(authorization: str = Header(None)):
     if not authorization or not authorization.startswith("Bearer "):
@@ -58,6 +60,62 @@ def verify_firebase_token(authorization: str = Header(None)):
             status_code=401,
             detail="Token Firebase tidak valid atau sudah kedaluwarsa."
         )
+
+
+def resolve_landwise_role(current_user: dict, conn=None) -> str:
+    """
+    Menentukan peran pengguna berdasarkan token Firebase.
+
+    Skema tabel pengguna.akun pada database saat ini menggunakan kolom:
+    id_akun, id_peran, nama_lengkap, username, email, password_hash.
+    Karena itu pencocokan dilakukan melalui email atau username Firebase,
+    tanpa mengasumsikan kolom firebase_uid/status_akun tersedia.
+
+    Akun Firebase non-anonim yang emailnya sudah diverifikasi tetapi belum
+    memiliki baris di pengguna.akun diberi peran default MASYARAKAT.
+    """
+    sign_in_provider = current_user.get("firebase", {}).get("sign_in_provider")
+
+    if sign_in_provider == "anonymous":
+        return "GUEST"
+
+    firebase_uid = current_user.get("uid")
+    email = current_user.get("email")
+    email_verified = current_user.get("email_verified", False)
+
+    if not firebase_uid or not email or not email_verified:
+        raise HTTPException(
+            status_code=403,
+            detail="Akun Firebase harus menggunakan email yang sudah diverifikasi."
+        )
+
+    account_query = text("""
+        SELECT UPPER(p.kode_peran) AS kode_peran
+        FROM pengguna.akun a
+        JOIN pengguna.peran p
+            ON a.id_peran = p.id_peran
+        WHERE LOWER(COALESCE(a.email, '')) = LOWER(:email)
+           OR COALESCE(a.username, '') = :firebase_uid
+           OR COALESCE(a.username, '') = :firebase_username
+        LIMIT 1
+    """)
+
+    params = {
+        "email": email,
+        "firebase_uid": firebase_uid,
+        "firebase_username": f"firebase_{firebase_uid}",
+    }
+
+    if conn is not None:
+        role = conn.execute(account_query, params).scalar()
+    else:
+        with engine.connect() as connection:
+            role = connection.execute(account_query, params).scalar()
+
+    # Pendaftaran email/password di Firebase adalah sumber autentikasi.
+    # Jika belum ada baris role di tabel lokal, perlakukan akun terverifikasi
+    # sebagai Masyarakat; kuota tetap diisolasi berdasarkan Firebase UID.
+    return role or "MASYARAKAT"
 
 app.add_middleware(
     CORSMiddleware,
@@ -512,30 +570,19 @@ def get_tax_data(
 def get_map_persil(
     current_user: dict = Depends(verify_firebase_token)
 ):
-    """
-    Hak akses peta hanya dibagi menjadi dua:
-    - GUEST: Firebase anonymous
-    - USER: Firebase login yang cocok dengan akun di pengguna.akun
+    # Firebase menjadi sumber autentikasi utama. Peran tambahan dibaca
+    # dari pengguna.akun bila tersedia; akun Firebase terverifikasi yang
+    # belum tercatat diberi peran default MASYARAKAT.
+    role = resolve_landwise_role(current_user)
 
-    Pencocokan akun menggunakan email atau UID Firebase yang disimpan
-    pada kolom username dengan format firebase_<uid> / <uid>.
-    """
+    # Batasi akses peta
+    if role not in ["GUEST", "MASYARAKAT"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Peran ini belum memiliki akses peta."
+        )
 
-    firebase_uid = current_user.get("uid")
-    sign_in_provider = current_user.get("firebase", {}).get(
-        "sign_in_provider"
-    )
-
-    # Hak akses hanya dua kategori:
-    # - GUEST: Firebase anonymous
-    # - USER: semua pengguna yang berhasil login dengan akun Firebase.
-    # Tidak perlu mencocokkan pengguna ke tabel pengguna.akun.
-    if sign_in_provider == "anonymous":
-        role = "GUEST"
-    else:
-        role = "USER"
-
-    # 3. Query GeoJSON untuk GUEST hanya menampilkan atribut publik.
+    # Query khusus Guest
     if role == "GUEST":
         query = text("""
             SELECT jsonb_build_object(
@@ -562,7 +609,7 @@ def get_map_persil(
             WHERE geom IS NOT NULL;
         """)
 
-    # 3. USER yang berhasil login Firebase mendapat atribut persil lengkap.
+    # Query lengkap untuk User/Masyarakat
     else:
         query = text("""
             SELECT jsonb_build_object(
@@ -609,10 +656,7 @@ def get_map_persil(
 
         return result["geojson"]
 
-    except HTTPException:
-        raise
-
-    except Exception:
+    except Exception as e:
         raise HTTPException(
             status_code=500,
             detail="Gagal mengambil data persil."
@@ -717,3 +761,68 @@ def get_toponimi():
 
     with engine.connect() as conn:
         return conn.execute(query).scalar()
+
+
+# ==========================================
+# KUOTA UNDUHAN PERSIL & HASIL DIGITASI
+# Satu kali per akun per hari (WIB), semua format digabung.
+# Maksimal 5 fitur per berkas.
+# ==========================================
+class DownloadConsumeRequest(BaseModel):
+    format: str = Field(min_length=1, max_length=40)
+    feature_count: int = Field(ge=1, le=5)
+
+
+@app.post("/downloads/consume")
+def consume_download_quota(
+    payload: DownloadConsumeRequest,
+    current_user: dict = Depends(verify_firebase_token)
+):
+    firebase_uid = current_user.get("uid")
+    sign_in_provider = current_user.get("firebase", {}).get("sign_in_provider")
+    if not firebase_uid or sign_in_provider == "anonymous":
+        raise HTTPException(status_code=403, detail="Fitur unduhan hanya tersedia untuk akun Masyarakat. Silakan login menggunakan akun Masyarakat.")
+
+    allowed_formats = {"kml", "pdf", "digitasi-kml", "digitasi-pdf"}
+    if payload.format.lower() not in allowed_formats:
+        raise HTTPException(status_code=400, detail="Format unduhan tidak didukung. Gunakan KML atau PDF.")
+
+    today_wib = datetime.now(timezone(timedelta(hours=7))).date()
+    try:
+        with engine.begin() as conn:
+            role = resolve_landwise_role(current_user, conn=conn)
+            if role != "MASYARAKAT":
+                raise HTTPException(status_code=403, detail="Fitur unduhan hanya tersedia untuk akun Masyarakat.")
+
+            conn.execute(text("CREATE SCHEMA IF NOT EXISTS sistem"))
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS sistem.kuota_unduhan_harian (
+                    id BIGSERIAL PRIMARY KEY,
+                    firebase_uid TEXT NOT NULL,
+                    tanggal_unduh DATE NOT NULL,
+                    format_terakhir VARCHAR(40) NOT NULL,
+                    jumlah_fitur INTEGER NOT NULL CHECK (jumlah_fitur BETWEEN 1 AND 5),
+                    dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    CONSTRAINT uq_kuota_unduhan_harian UNIQUE (firebase_uid, tanggal_unduh)
+                )
+            """))
+            inserted = conn.execute(text("""
+                INSERT INTO sistem.kuota_unduhan_harian
+                    (firebase_uid, tanggal_unduh, format_terakhir, jumlah_fitur)
+                VALUES (:uid, :tanggal, :format, :jumlah)
+                ON CONFLICT (firebase_uid, tanggal_unduh) DO NOTHING
+                RETURNING id
+            """), {
+                "uid": firebase_uid,
+                "tanggal": today_wib,
+                "format": payload.format.lower(),
+                "jumlah": payload.feature_count
+            }).scalar()
+            if not inserted:
+                raise HTTPException(status_code=429, detail="Kuota unduhan hari ini sudah digunakan. Coba lagi besok.")
+        return {"status": "success", "message": "Kuota unduhan berhasil digunakan.", "tanggal": str(today_wib)}
+    except HTTPException:
+        raise
+    except Exception as error:
+        print("Gagal memproses kuota unduhan:", error)
+        raise HTTPException(status_code=500, detail="Gagal memverifikasi kuota unduhan.")
