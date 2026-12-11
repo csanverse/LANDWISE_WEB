@@ -47,7 +47,6 @@ function DataPertanahan() {
     page: 1
   })}`)?.data || []
 )
-summary
 const [total, setTotal] = useState(() =>
   getCache(`${CACHE_PREFIX}page_${JSON.stringify({
     search: '',

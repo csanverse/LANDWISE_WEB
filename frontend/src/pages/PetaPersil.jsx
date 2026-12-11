@@ -860,7 +860,7 @@ function MapMeasurement() {
   const downloadDigitizedPolygons = async format => {
     if (digitasiDownloading) return
     if (isGuest) {
-      alert('Fitur unduhan hanya tersedia untuk akun Masyarakat. Silakan login menggunakan akun Masyarakat.')
+      alert('Fitur unduhan hanya tersedia untuk akun yang terdaftar. Silakan daftar untuk menggunakan fitur ini.')
       return
     }
 
@@ -3704,7 +3704,7 @@ function PetaPersil() {
     // Jika ada beberapa persil yang dicentang, unduh sebagai satu PDF gabungan.
     if (selectedParcels.length > 0) {
       if (isGuest) {
-        alert('Fitur unduhan PDF gabungan hanya tersedia untuk akun Masyarakat. Silakan login menggunakan akun Masyarakat.')
+        alert('Fitur unduhan hanya tersedia untuk akun yang terdaftar. Silakan daftar untuk menggunakan fitur ini.')
         return
       }
 
