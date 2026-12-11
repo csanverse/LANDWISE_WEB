@@ -837,7 +837,7 @@ function MapMeasurement() {
       : polygonElements
   }
 
-  const consumeDigitasiQuota = async (format, featureCount) => {
+  const consumeDigitasiQuota = async format => {
     const firebaseUser = auth.currentUser
     if (!firebaseUser) throw new Error('Sesi login tidak ditemukan. Silakan login kembali.')
     const token = await firebaseUser.getIdToken()
@@ -847,7 +847,7 @@ function MapMeasurement() {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`
       },
-      body: JSON.stringify({ format, feature_count: featureCount })
+      body: JSON.stringify({ format })
     })
     const result = await response.json().catch(() => ({}))
     if (!response.ok) {
@@ -1180,8 +1180,7 @@ function MapMeasurement() {
 
       // Verifikasi kuota sebelum memulai unduhan.
       await consumeDigitasiQuota(
-        format === 'kml' ? 'digitasi-kml' : 'digitasi-pdf',
-        features.length
+        format === 'kml' ? 'digitasi-kml' : 'digitasi-pdf'
       )
 
       // Beri browser waktu untuk memulai unduhan sebelum URL dilepas.
@@ -2219,6 +2218,131 @@ async function downloadParcelPDF(
 }
 
 
+
+function getParcelSelectionKey(feature) {
+  const properties = feature?.properties || {}
+  const nop = Object.entries(properties).find(([key, value]) =>
+    ['nop', 'nomor_objek_pajak', 'nomor_persil', 'fid'].includes(normalizeKey(key)) &&
+    value !== null && value !== undefined && String(value).trim() !== ''
+  )?.[1]
+
+  if (nop !== undefined) return `id:${String(nop).trim()}`
+  const coordinates = feature?.geometry?.coordinates
+  return `geom:${JSON.stringify(coordinates || properties)}`
+}
+
+async function downloadMultipleParcelPDF(features, basemap = 'osm', restricted = false) {
+  if (!Array.isArray(features) || !features.length) {
+    throw new Error('Pilih minimal satu bidang tanah.')
+  }
+  if (features.length > 10) {
+    throw new Error('Maksimal 10 bidang tanah dalam satu PDF.')
+  }
+
+  const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
+  const pageWidth = pdf.internal.pageSize.getWidth()
+  const pageHeight = pdf.internal.pageSize.getHeight()
+  const margin = 16
+  const contentWidth = pageWidth - margin * 2
+
+  for (let index = 0; index < features.length; index += 1) {
+    const feature = features[index]
+    if (index > 0) pdf.addPage()
+
+    const properties = feature?.properties || {}
+    const analysis = analyzeParcelGeometry(feature)
+    const excluded = ['geom', 'geometry', 'the_geom', 'shape']
+    const rows = Object.entries(properties).filter(([key, value]) =>
+      value !== null && value !== undefined && value !== '' &&
+      !excluded.includes(key.toLowerCase()) &&
+      (!restricted || isGuestVisibleField(key))
+    )
+
+    let y = 18
+    pdf.setFont('helvetica', 'bold')
+    pdf.setFontSize(14)
+    pdf.setTextColor(23, 79, 61)
+    pdf.text(`INFORMASI BIDANG TANAH ${index + 1}`, margin, y)
+    pdf.setTextColor(0, 0, 0)
+    y += 7
+
+    pdf.setFont('helvetica', 'normal')
+    pdf.setFontSize(8)
+    pdf.text(`Bidang ${index + 1} dari ${features.length} | ${new Date().toLocaleString('id-ID')}`, margin, y)
+    y += 7
+    pdf.setDrawColor(190, 200, 193)
+    pdf.line(margin, y, pageWidth - margin, y)
+    y += 7
+
+    let map = null
+    try {
+      if (feature.geometry) map = await renderParcelMapImage(feature.geometry, basemap)
+    } catch (error) {
+      console.warn('Peta PDF persil terpilih tidak dapat dibuat:', error)
+    }
+
+    if (map?.dataUrl) {
+      const imageHeight = Math.min(contentWidth * map.ratio, 105)
+      if (y + imageHeight + 8 > pageHeight - 18) {
+        pdf.addPage()
+        y = 18
+      }
+      pdf.addImage(map.dataUrl, 'JPEG', margin, y, contentWidth, imageHeight)
+      pdf.setDrawColor(205, 215, 208)
+      pdf.rect(margin, y, contentWidth, imageHeight)
+      y += imageHeight + 8
+    }
+
+    const addRow = (label, value) => {
+      const labelLines = pdf.splitTextToSize(String(label), contentWidth * 0.32)
+      const valueLines = pdf.splitTextToSize(String(value ?? '-'), contentWidth * 0.62)
+      const rowHeight = Math.max(labelLines.length, valueLines.length) * 4.5 + 4
+      if (y + rowHeight > pageHeight - 15) {
+        pdf.addPage()
+        y = 18
+      }
+      pdf.setFont('helvetica', 'bold')
+      pdf.setFontSize(8)
+      pdf.text(labelLines, margin, y)
+      pdf.setFont('helvetica', 'normal')
+      pdf.text(valueLines, margin + contentWidth * 0.36, y)
+      y += rowHeight
+      pdf.setDrawColor(225, 230, 226)
+      pdf.line(margin, y - 2, pageWidth - margin, y - 2)
+    }
+
+    pdf.setFont('helvetica', 'bold')
+    pdf.setFontSize(10)
+    pdf.setTextColor(23, 79, 61)
+    pdf.text('INFORMASI GEOMETRI', margin, y)
+    pdf.setTextColor(0, 0, 0)
+    y += 6
+
+    if (analysis) {
+      addRow('Luas bidang', formatArea(analysis.area))
+      addRow('Keliling bidang', `${(analysis.perimeter * 1000).toFixed(2)} meter`)
+      addRow('Koordinat pusat', `${analysis.centroid.latitude.toFixed(6)}, ${analysis.centroid.longitude.toFixed(6)}`)
+      addRow('Sistem koordinat', 'WGS 84 (EPSG:4326)')
+    }
+
+    y += 3
+    pdf.setFont('helvetica', 'bold')
+    pdf.setFontSize(10)
+    pdf.setTextColor(23, 79, 61)
+    pdf.text('ATRIBUT BIDANG TANAH', margin, y)
+    pdf.setTextColor(0, 0, 0)
+    y += 6
+
+    if (restricted) {
+      addRow('Keterangan', 'Informasi terbatas untuk Guest.')
+    }
+    rows.forEach(([key, value]) => addRow(key.replaceAll('_', ' '), value))
+  }
+
+  pdf.save(`LANDWISE_Informasi_${features.length}_Persil_${new Date().toISOString().slice(0, 10)}.pdf`)
+}
+
+
 function isPointInRing(point, ring) {
   const [x, y] = point
   let inside = false
@@ -2271,6 +2395,8 @@ function PersilPopup({
   persilGeoJSON,
   onSelectParcel,
   onAnalyzeParcel,
+  selectedParcelKeys = [],
+  onToggleParcelSelection = () => {},
   searchResultFeature,
   isVisible,
   restricted = false,
@@ -2472,6 +2598,25 @@ function PersilPopup({
           >
             <div className="parcel-feature-popup">
               <div className="parcel-popup-content">
+                <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 0', marginBottom: '6px', borderBottom: '1px solid #e5e7eb', fontWeight: 700, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={selectedParcelKeys.includes(getParcelSelectionKey(
+                      persilGeoJSON.features.find(item =>
+                        item.properties === properties ||
+                        JSON.stringify(item.properties) === JSON.stringify(properties)
+                      )
+                    ))}
+                    onChange={() => {
+                      const selectedFeature = persilGeoJSON.features.find(item =>
+                        item.properties === properties ||
+                        JSON.stringify(item.properties) === JSON.stringify(properties)
+                      )
+                      if (selectedFeature) onToggleParcelSelection(selectedFeature)
+                    }}
+                  />
+                  Pilih bidang untuk PDF gabungan
+                </label>
                 {nopKey && !restricted && (
                   <div className="parcel-popup-row parcel-popup-nop">
                     <span>Nomor Objek Pajak (NOP)</span>
@@ -3372,6 +3517,7 @@ function PetaPersil() {
   const [locationMessage, setLocationMessage] = useState('')
   const [selectedParcel, setSelectedParcel] = useState(null)
   const [selectedParcelAnalysis, setSelectedParcelAnalysis] = useState(null)
+  const [selectedParcels, setSelectedParcels] = useState([])
   const [uploadedLayers, setUploadedLayers] = useState([])
   const [persilGeoJSON, setPersilGeoJSON] = useState(null)
   const [persilLoading, setPersilLoading] = useState(true)
@@ -3539,11 +3685,45 @@ function PetaPersil() {
     setSearchResults([])
   }
 
+  const toggleSelectedParcel = feature => {
+    const key = getParcelSelectionKey(feature)
+    setSelectedParcels(previous => {
+      const exists = previous.some(item => getParcelSelectionKey(item) === key)
+      if (exists) return previous.filter(item => getParcelSelectionKey(item) !== key)
+      if (previous.length >= 5) {
+        alert('Maksimal 5 bidang tanah dapat dipilih untuk satu PDF gabungan.')
+        return previous
+      }
+      return [...previous, feature]
+    })
+  }
+
   const handleDownloadPDF = async () => {
-    if (!selectedParcel || pdfLoading) return
+    if (pdfLoading) return
+
+    // Jika ada beberapa persil yang dicentang, unduh sebagai satu PDF gabungan.
+    if (selectedParcels.length > 0) {
+      if (isGuest) {
+        alert('Fitur unduhan PDF gabungan hanya tersedia untuk akun Masyarakat. Silakan login menggunakan akun Masyarakat.')
+        return
+      }
+
+      setPdfLoading(true)
+      try {
+        await downloadMultipleParcelPDF(selectedParcels, basemap, isGuest)
+      } catch (error) {
+        console.error('Unduh PDF gabungan persil:', error)
+        alert(error.message || 'PDF gabungan gagal dibuat. Silakan coba lagi.')
+      } finally {
+        setPdfLoading(false)
+      }
+      return
+    }
+
+    // Jika hanya satu persil yang dipilih lewat klik peta, gunakan PDF persil biasa.
+    if (!selectedParcel) return
 
     setPdfLoading(true)
-
     try {
       await downloadParcelPDF(
         selectedParcel,
@@ -3569,6 +3749,7 @@ function PetaPersil() {
 
     setSelectedParcel(null)
     setSelectedParcelAnalysis(null)
+    setSelectedParcels([])
 
     setUploadedLayers([])
     setLayers(initialLayers.map(layer => ({ ...layer })))
@@ -3767,6 +3948,8 @@ function PetaPersil() {
             persilGeoJSON={persilGeoJSON}
             onSelectParcel={setSelectedParcel}
             onAnalyzeParcel={setSelectedParcelAnalysis}
+            selectedParcelKeys={selectedParcels.map(getParcelSelectionKey)}
+            onToggleParcelSelection={toggleSelectedParcel}
             searchResultFeature={searchResultFeature}
             restricted={isGuest}
             isVisible={activeLayers.some(
@@ -3890,15 +4073,21 @@ function PetaPersil() {
           <button
             type="button"
             className="parcel-toolbar-button"
-            disabled={!selectedParcel || pdfLoading}
+            disabled={(!selectedParcel && selectedParcels.length === 0) || pdfLoading}
             title={
-              selectedParcel
-                ? 'Unduh informasi persil sebagai PDF'
-                : 'Pilih bidang tanah terlebih dahulu'
+              selectedParcels.length > 0
+                ? `Unduh informasi ${selectedParcels.length} persil terpilih dalam satu PDF`
+                : selectedParcel
+                  ? 'Unduh informasi persil sebagai PDF'
+                  : 'Pilih bidang tanah terlebih dahulu'
             }
             onClick={handleDownloadPDF}
           >
-            {pdfLoading ? 'Menyiapkan PDF...' : '↓ PDF Info Persil'}
+            {pdfLoading
+              ? 'Menyiapkan PDF...'
+              : selectedParcels.length > 0
+                ? `↓ PDF Info Persil (${selectedParcels.length})`
+                : '↓ PDF Info Persil'}
           </button>
 
           <button

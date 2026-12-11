@@ -764,16 +764,93 @@ def get_toponimi():
 
 
 # ==========================================
-# KUOTA UNDUHAN PERSIL & HASIL DIGITASI
-# Satu kali per akun per hari (WIB), semua format digabung.
-# Maksimal 5 fitur per berkas.
+# KUOTA UNDUHAN HASIL DIGITASI
+# Per akun per hari (WIB): maksimal 3 KML dan 3 PDF.
+# Kuota KML dan PDF dihitung terpisah.
 # ==========================================
 class DownloadConsumeRequest(BaseModel):
     format: str = Field(min_length=1, max_length=40)
-    feature_count: int = Field(ge=1, le=5)
 
 
 @app.post("/downloads/consume")
+def consume_download_quota(
+    payload: DownloadConsumeRequest,
+    current_user: dict = Depends(verify_firebase_token)
+):
+    firebase_uid = current_user.get("uid")
+    sign_in_provider = current_user.get("firebase", {}).get("sign_in_provider")
+    if not firebase_uid or sign_in_provider == "anonymous":
+        raise HTTPException(status_code=403, detail="Fitur unduhan hanya tersedia untuk akun Masyarakat. Silakan login menggunakan akun Masyarakat.")
+
+    download_format = payload.format.lower()
+    if download_format not in {"digitasi-kml", "digitasi-pdf"}:
+        raise HTTPException(status_code=400, detail="Format kuota digitasi tidak didukung. Gunakan digitasi-kml atau digitasi-pdf.")
+
+    today_wib = datetime.now(timezone(timedelta(hours=7))).date()
+    try:
+        with engine.begin() as conn:
+            role = resolve_landwise_role(current_user, conn=conn)
+            if role != "MASYARAKAT":
+                raise HTTPException(status_code=403, detail="Fitur unduhan hanya tersedia untuk akun Masyarakat.")
+
+            conn.execute(text("CREATE SCHEMA IF NOT EXISTS sistem"))
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS sistem.kuota_digitasi_harian (
+                    id BIGSERIAL PRIMARY KEY,
+                    firebase_uid TEXT NOT NULL,
+                    tanggal_unduh DATE NOT NULL,
+                    jumlah_kml INTEGER NOT NULL DEFAULT 0 CHECK (jumlah_kml BETWEEN 0 AND 3),
+                    jumlah_pdf INTEGER NOT NULL DEFAULT 0 CHECK (jumlah_pdf BETWEEN 0 AND 3),
+                    dibuat_pada TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    diperbarui_pada TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    CONSTRAINT uq_kuota_digitasi_harian UNIQUE (firebase_uid, tanggal_unduh)
+                )
+            """))
+
+            if download_format == "digitasi-kml":
+                quota_column = "jumlah_kml"
+                insert_values = "1, 0"
+                update_expression = "jumlah_kml = sistem.kuota_digitasi_harian.jumlah_kml + 1"
+                quota_message = "Kuota unduhan KML digitasi hari ini sudah mencapai 3 kali. Coba lagi besok."
+            else:
+                quota_column = "jumlah_pdf"
+                insert_values = "0, 1"
+                update_expression = "jumlah_pdf = sistem.kuota_digitasi_harian.jumlah_pdf + 1"
+                quota_message = "Kuota unduhan PDF digitasi hari ini sudah mencapai 3 kali. Coba lagi besok."
+
+            consumed = conn.execute(text(f"""
+                INSERT INTO sistem.kuota_digitasi_harian
+                    (firebase_uid, tanggal_unduh, jumlah_kml, jumlah_pdf)
+                VALUES (:uid, :tanggal, {insert_values})
+                ON CONFLICT (firebase_uid, tanggal_unduh) DO UPDATE
+                SET {update_expression},
+                    diperbarui_pada = NOW()
+                WHERE sistem.kuota_digitasi_harian.{quota_column} < 3
+                RETURNING jumlah_kml, jumlah_pdf
+            """), {
+                "uid": firebase_uid,
+                "tanggal": today_wib
+            }).mappings().first()
+
+            if not consumed:
+                raise HTTPException(status_code=429, detail=quota_message)
+
+        return {
+            "status": "success",
+            "message": "Kuota unduhan digitasi berhasil digunakan.",
+            "tanggal": str(today_wib),
+            "kuota": {
+                "kml": {"terpakai": consumed["jumlah_kml"], "maksimal": 3},
+                "pdf": {"terpakai": consumed["jumlah_pdf"], "maksimal": 3}
+            }
+        }
+    except HTTPException:
+        raise
+    except Exception as error:
+        print("Gagal memproses kuota unduhan digitasi:", error)
+        raise HTTPException(status_code=500, detail="Gagal memverifikasi kuota unduhan digitasi.")
+
+
 def consume_download_quota(
     payload: DownloadConsumeRequest,
     current_user: dict = Depends(verify_firebase_token)
