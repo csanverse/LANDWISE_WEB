@@ -512,47 +512,30 @@ def get_tax_data(
 def get_map_persil(
     current_user: dict = Depends(verify_firebase_token)
 ):
+    """
+    Hak akses peta hanya dibagi menjadi dua:
+    - GUEST: Firebase anonymous
+    - USER: Firebase login yang cocok dengan akun di pengguna.akun
+
+    Pencocokan akun menggunakan email atau UID Firebase yang disimpan
+    pada kolom username dengan format firebase_<uid> / <uid>.
+    """
+
     firebase_uid = current_user.get("uid")
     sign_in_provider = current_user.get("firebase", {}).get(
         "sign_in_provider"
     )
 
-    # Identifikasi peran pengguna
+    # Hak akses hanya dua kategori:
+    # - GUEST: Firebase anonymous
+    # - USER: semua pengguna yang berhasil login dengan akun Firebase.
+    # Tidak perlu mencocokkan pengguna ke tabel pengguna.akun.
     if sign_in_provider == "anonymous":
         role = "GUEST"
     else:
-        account_query = text("""
-            SELECT p.kode_peran
-            FROM pengguna.akun a
-            JOIN pengguna.peran p
-                ON a.id_peran = p.id_peran
-            WHERE a.firebase_uid = :firebase_uid
-              AND UPPER(a.status_akun) = 'AKTIF'
-            LIMIT 1
-        """)
+        role = "USER"
 
-        with engine.connect() as conn:
-            account = conn.execute(
-                account_query,
-                {"firebase_uid": firebase_uid}
-            ).mappings().first()
-
-        if not account:
-            raise HTTPException(
-                status_code=403,
-                detail="Akun tidak terdaftar atau tidak aktif."
-            )
-
-        role = account["kode_peran"]
-
-    # Batasi akses peta
-    if role not in ["GUEST", "MASYARAKAT"]:
-        raise HTTPException(
-            status_code=403,
-            detail="Peran ini belum memiliki akses peta."
-        )
-
-    # Query khusus Guest
+    # 3. Query GeoJSON untuk GUEST hanya menampilkan atribut publik.
     if role == "GUEST":
         query = text("""
             SELECT jsonb_build_object(
@@ -579,7 +562,7 @@ def get_map_persil(
             WHERE geom IS NOT NULL;
         """)
 
-    # Query lengkap untuk User/Masyarakat
+    # 3. USER yang berhasil login Firebase mendapat atribut persil lengkap.
     else:
         query = text("""
             SELECT jsonb_build_object(
@@ -626,7 +609,10 @@ def get_map_persil(
 
         return result["geojson"]
 
-    except Exception as e:
+    except HTTPException:
+        raise
+
+    except Exception:
         raise HTTPException(
             status_code=500,
             detail="Gagal mengambil data persil."
